@@ -45,6 +45,12 @@ pub fn run() {
                     }
                     "quit" => {
                         log::info!("Cierre controlado solicitado desde la bandeja del sistema.");
+                        if let Some(db_state) = app.try_state::<DbState>() {
+                            if let Ok(conn) = db_state.conn.lock() {
+                                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;");
+                                log::info!("Checkpoint de WAL SQLite completado antes del cierre.");
+                            }
+                        }
                         app.exit(0);
                     }
                     _ => {}
