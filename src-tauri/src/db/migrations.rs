@@ -550,7 +550,51 @@ pub fn apply_migration_003(conn: &mut Connection) -> TemperaResult<()> {
         )?;
     }
 
-    // 5. Aislamiento preventivo de cuentas con roles desconocidos, nulos o vacíos en historical_unresolved_accounts
+    // 5. Registrar trazabilidad literal de transformaciones de roles en user_role_history_log
+    // 5.1. Registrar cuentas que entran en cuarentena (roles desconocidos, nulos o vacíos)
+    tx.execute(
+        "INSERT OR IGNORE INTO user_role_history_log (
+            id, user_id, original_role_value, canonical_role_assigned, migration_version, transformation_status, details
+         )
+         SELECT 
+            'role-log-' || id,
+            id,
+            role,
+            'HISTORICAL_UNKNOWN_ROLE',
+            '003_auth_security_subsystem',
+            'QUARANTINED',
+            'Cuenta con rol no reconocido o nulo aislada en cuarentena administrativa'
+         FROM users
+         WHERE role NOT IN ('superadmin', 'supervisor', 'operator', 'auditor', 'SUPERADMIN', 'ADMINISTRATOR', 'OPERATOR_IN_CHARGE', 'AUDITOR')
+            OR role IS NULL 
+            OR length(trim(COALESCE(role, ''))) = 0;",
+        [],
+    )?;
+
+    // 5.2. Registrar cuentas conocidas antes de homologar preservando el valor histórico literal exacto
+    tx.execute(
+        "INSERT OR IGNORE INTO user_role_history_log (
+            id, user_id, original_role_value, canonical_role_assigned, migration_version, transformation_status, details
+         )
+         SELECT 
+            'role-log-' || id,
+            id,
+            role,
+            CASE 
+                WHEN role IN ('superadmin', 'SUPERADMIN') THEN 'SUPERADMIN'
+                WHEN role IN ('supervisor', 'ADMINISTRATOR') THEN 'ADMINISTRATOR'
+                WHEN role IN ('operator', 'OPERATOR_IN_CHARGE') THEN 'OPERATOR_IN_CHARGE'
+                WHEN role IN ('auditor', 'AUDITOR') THEN 'AUDITOR'
+            END,
+            '003_auth_security_subsystem',
+            'HOMOLOGATED',
+            'Homologación determinista de rol histórico a rol institucional canónico'
+         FROM users
+         WHERE role IN ('superadmin', 'supervisor', 'operator', 'auditor', 'SUPERADMIN', 'ADMINISTRATOR', 'OPERATOR_IN_CHARGE', 'AUDITOR');",
+        [],
+    )?;
+
+    // 5.3. Aislamiento preventivo de cuentas con roles desconocidos, nulos o vacíos en historical_unresolved_accounts
     tx.execute(
         "INSERT OR IGNORE INTO historical_unresolved_accounts (user_id, original_role_value, quarantine_reason)
          SELECT id, role, 'Rol no reconocido durante la migración 003'
@@ -561,7 +605,7 @@ pub fn apply_migration_003(conn: &mut Connection) -> TemperaResult<()> {
         [],
     )?;
 
-    // Desactivar obligatoriamente y marcar cambio de contraseña a las cuentas en cuarentena
+    // 5.4. Desactivar obligatoriamente y marcar cambio de contraseña a las cuentas en cuarentena
     tx.execute(
         "UPDATE users 
          SET role = 'HISTORICAL_UNKNOWN_ROLE', is_active = 0, must_change_password = 1
@@ -569,7 +613,7 @@ pub fn apply_migration_003(conn: &mut Connection) -> TemperaResult<()> {
         [],
     )?;
 
-    // 6. Homologación determinista de roles canónicos reconocidos
+    // 6. Homologación determinista de roles canónicos reconocidos en users
     tx.execute(
         "UPDATE users SET role = 'SUPERADMIN' WHERE role IN ('superadmin', 'SUPERADMIN');",
         [],

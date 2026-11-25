@@ -465,7 +465,7 @@ erDiagram
 - `last_login_utc` (TEXT): Última sesión iniciada.
 
 #### 4.7.2. `historical_unresolved_accounts` (Cuarentena de Cuentas Anómalas) — **[Migración 003]**
-- `user_id` (TEXT, PK, FK -> `users(id)` ON DELETE CASCADE): Usuario en cuarentena.
+- `user_id` (TEXT, PK, FK -> `users(id)` ON DELETE RESTRICT): Usuario en cuarentena. La regla `ON DELETE RESTRICT` impide la eliminación física silenciosa del usuario.
 - `original_role_value` (TEXT): Valor literal del rol histórico previo a la migración 003.
 - `quarantine_reason` (TEXT, NOT NULL): Causa de aislamiento ('Rol no reconocido durante migración 003').
 - `flagged_at_utc` (TEXT, NOT NULL, DEFAULT `(strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))`).
@@ -475,7 +475,7 @@ erDiagram
 
 #### 4.7.3. `user_sessions` (Catálogo Persistente de Sesiones) — **[Tabla 25 — Migración 003]**
 - `id` (TEXT, PK): UUIDv4 de la sesión.
-- `user_id` (TEXT, NOT NULL, FK -> `users(id)` ON DELETE CASCADE).
+- `user_id` (TEXT, NOT NULL, FK -> `users(id)` ON DELETE RESTRICT): La regla `ON DELETE RESTRICT` impide la eliminación física del usuario mientras existan registros de sesiones. La desactivación ordinaria se realiza mediante `is_active = 0`.
 - `session_token_hash` (TEXT, NOT NULL, UNIQUE): Hash SHA-256 del token opaco CSPRNG de 32 bytes (el token original nunca se almacena en disco).
 - `created_at_utc` (TEXT, NOT NULL, DEFAULT `(strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))`).
 - `last_activity_utc` (TEXT, NOT NULL, DEFAULT `(strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))`).
@@ -486,7 +486,17 @@ erDiagram
 - `client_machine_name` (TEXT): Nombre de la estación de trabajo física.
 - `os_user_name` (TEXT): Nombre de usuario de red o Windows local.
 
-#### 4.7.4. `system_configuration` (Configuración e Inicialización Irreversible) — **[Migración 003]**
+#### 4.7.4. `user_role_history_log` (Trazabilidad y Transformación Histórica de Roles) — **[Tabla 26 — Migración 003]**
+- `id` (TEXT, PK): Identificador único del registro de transformación (`role-log-<user_id>`).
+- `user_id` (TEXT, NOT NULL, FK -> `users(id)` ON DELETE RESTRICT): Usuario transformado u homologado.
+- `original_role_value` (TEXT): Valor histórico literal exacto ('superadmin', 'supervisor', 'operator', 'auditor', o valores anómalos/nulos) antes de aplicar la migración.
+- `canonical_role_assigned` (TEXT, NOT NULL): Rol institucional asignado ('SUPERADMIN', 'ADMINISTRATOR', 'OPERATOR_IN_CHARGE', 'AUDITOR', 'HISTORICAL_UNKNOWN_ROLE').
+- `migration_version` (TEXT, NOT NULL, DEFAULT '003_auth_security_subsystem'): Identificador de la migración que ejecutó la transformación.
+- `transformation_status` (TEXT, NOT NULL): `CHECK(transformation_status IN ('HOMOLOGATED', 'QUARANTINED'))`.
+- `details` (TEXT): Explicación técnica de la transformación efectuada.
+- `transformed_at_utc` (TEXT, NOT NULL, DEFAULT `(strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))`).
+
+#### 4.7.5. `system_configuration` (Configuración e Inicialización Irreversible) — **[Migración 003]**
 - `key` (TEXT, PK): Nombre del parámetro ('system_bootstrap_completed', etc.).
 - `value` (TEXT, NOT NULL): Valor configurado.
 - `is_locked` (INTEGER, NOT NULL, DEFAULT 0): `CHECK(is_locked IN (0, 1))`.
@@ -494,7 +504,7 @@ erDiagram
 - `updated_at_utc` (TEXT, NOT NULL, DEFAULT `(strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))`).
 - *Inmutabilidad absoluta:* Protegida por triggers `trg_protect_locked_system_configuration` y `trg_prevent_delete_locked_system_configuration` que abortan `UPDATE` y `DELETE` si `is_locked = 1`.
 
-#### 4.7.5. `user_area_scopes` (Alcance Operativo de Usuarios)
+#### 4.7.6. `user_area_scopes` (Alcance Operativo de Usuarios)
 - `id` (TEXT, PK): UUIDv4 del alcance.
 - `user_id` (TEXT, NOT NULL, FK -> `users(id)` ON DELETE CASCADE).
 - `facility_id` (TEXT, NOT NULL, FK -> `facilities(id)` ON DELETE CASCADE).

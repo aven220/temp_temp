@@ -35,7 +35,7 @@ END;
 
 -- 2. TABLA DE CUARENTENA PARA CUENTAS CON ROLES HISTÓRICOS DESCONOCIDOS O NULOS
 CREATE TABLE IF NOT EXISTS historical_unresolved_accounts (
-    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE RESTRICT,
     original_role_value TEXT,
     quarantine_reason TEXT NOT NULL,
     flagged_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS historical_unresolved_accounts (
 -- 3. TABLA DE SESIONES PERSISTENTES (TABLA 25 DEL MODELO DEFINITIVO)
 CREATE TABLE IF NOT EXISTS user_sessions (
     id TEXT PRIMARY KEY,
-    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
     session_token_hash TEXT NOT NULL UNIQUE,
     created_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
     last_activity_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
@@ -66,7 +66,22 @@ CREATE TABLE IF NOT EXISTS user_sessions (
 CREATE INDEX IF NOT EXISTS idx_user_sessions_lookup ON user_sessions(session_token_hash, is_revoked);
 CREATE INDEX IF NOT EXISTS idx_user_sessions_user_active ON user_sessions(user_id) WHERE is_revoked = 0;
 
--- 4. VISTA FORENSE DE HISTORIAL DE SESIONES
+-- 4. TABLA DE TRAZABILIDAD Y REGISTRO HISTÓRICO DE TRANSFORMACIONES DE ROLES
+CREATE TABLE IF NOT EXISTS user_role_history_log (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    original_role_value TEXT,
+    canonical_role_assigned TEXT NOT NULL,
+    migration_version TEXT NOT NULL DEFAULT '003_auth_security_subsystem',
+    transformation_status TEXT NOT NULL CHECK(transformation_status IN ('HOMOLOGATED', 'QUARANTINED')),
+    details TEXT,
+    transformed_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_role_history_user ON user_role_history_log(user_id);
+CREATE INDEX IF NOT EXISTS idx_user_role_history_status ON user_role_history_log(transformation_status);
+
+-- 5. VISTA FORENSE DE HISTORIAL DE SESIONES
 CREATE VIEW IF NOT EXISTS v_session_history AS
 SELECT 
     s.id AS session_id,

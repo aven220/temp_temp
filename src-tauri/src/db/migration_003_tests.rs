@@ -121,8 +121,8 @@ mod tests {
 
         migrations::apply_migration_003(&mut conn).expect("Fallo al aplicar migración 003");
 
-        // Validar presencia de las 3 nuevas tablas
-        let tables = ["system_configuration", "historical_unresolved_accounts", "user_sessions"];
+        // Validar presencia de las 4 nuevas tablas
+        let tables = ["system_configuration", "historical_unresolved_accounts", "user_sessions", "user_role_history_log"];
         for t in tables {
             let exists: i64 = conn.query_row(
                 "SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -267,7 +267,19 @@ mod tests {
         );
         assert!(insert_sess_err.is_err(), "Debe abortar si el usuario no existe (FK referencial activa)");
 
-        // 3. Foreign key check general
+        // 3. Comprobar ON DELETE RESTRICT: Intentar eliminar físicamente un usuario con sesiones debe fallar
+        let del_user_err = conn.execute("DELETE FROM users WHERE id = 'usr-admin-001'", []);
+        assert!(del_user_err.is_err(), "ON DELETE RESTRICT debe impedir eliminar físicamente usuarios con sesiones asociadas");
+
+        // 4. Intentar eliminar usuario referenciado en historical_unresolved_accounts -> Debe fallar por RESTRICT
+        let del_quarantine_user_err = conn.execute("DELETE FROM users WHERE id = 'usr-unk-01'", []);
+        assert!(del_quarantine_user_err.is_err(), "ON DELETE RESTRICT debe impedir eliminar usuarios en cuarentena");
+
+        // 5. Intentar eliminar usuario referenciado en user_role_history_log -> Debe fallar por RESTRICT
+        let del_log_user_err = conn.execute("DELETE FROM users WHERE id = 'usr-sup-001'", []);
+        assert!(del_log_user_err.is_err(), "ON DELETE RESTRICT debe impedir eliminar usuarios con historial de rol");
+
+        // 6. Foreign key check general
         let fk_violations: i64 = conn.query_row("PRAGMA foreign_key_check", [], |_| Ok(1)).unwrap_or(0);
         assert_eq!(fk_violations, 0, "No deben existir violaciones de FK tras la migración");
     }
@@ -385,5 +397,83 @@ mod tests {
         // Total de lecturas históricas intacto
         let readings_count: i64 = conn.query_row("SELECT COUNT(1) FROM measurement_readings", [], |r| r.get(0)).unwrap();
         assert_eq!(readings_count, 2, "Las 2 lecturas migradas deben permanecer intactas");
+    }
+
+    // =========================================================================
+    // PRUEBA 17: Trazabilidad completa y reconstrucción de roles en user_role_history_log (Prompt 03B.1A)
+    // =========================================================================
+    #[test]
+    fn test_17_user_role_history_log_traceability_and_preservation() {
+        let mut conn = create_populated_002_db();
+        migrations::apply_migration_003(&mut conn).unwrap();
+
+        // Verificar cantidad de registros en user_role_history_log (los 7 usuarios deben estar auditados)
+        let total_logged: i64 = conn.query_row("SELECT COUNT(1) FROM user_role_history_log", [], |r| r.get(0)).unwrap();
+        assert_eq!(total_logged, 7, "Todos los usuarios (conocidos y anómalos) deben tener trazabilidad en user_role_history_log");
+
+        // 1. superadmin -> SUPERADMIN (literal 'superadmin')
+        let (orig_adm, canon_adm, stat_adm): (String, String, String) = conn.query_row(
+            "SELECT original_role_value, canonical_role_assigned, transformation_status FROM user_role_history_log WHERE user_id = 'usr-admin-001'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(orig_adm, "superadmin", "Debe conservarse el valor literal original exacto");
+        assert_eq!(canon_adm, "SUPERADMIN");
+        assert_eq!(stat_adm, "HOMOLOGATED");
+
+        // 2. supervisor -> ADMINISTRATOR (literal 'supervisor')
+        let (orig_sup, canon_sup, stat_sup): (String, String, String) = conn.query_row(
+            "SELECT original_role_value, canonical_role_assigned, transformation_status FROM user_role_history_log WHERE user_id = 'usr-sup-001'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(orig_sup, "supervisor", "Debe conservarse el valor literal 'supervisor'");
+        assert_eq!(canon_sup, "ADMINISTRATOR");
+        assert_eq!(stat_sup, "HOMOLOGATED");
+
+        // 3. operator -> OPERATOR_IN_CHARGE (literal 'operator')
+        let (orig_op, canon_op, stat_op): (String, String, String) = conn.query_row(
+            "SELECT original_role_value, canonical_role_assigned, transformation_status FROM user_role_history_log WHERE user_id = 'usr-op-001'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(orig_op, "operator", "Debe conservarse el valor literal 'operator'");
+        assert_eq!(canon_op, "OPERATOR_IN_CHARGE");
+        assert_eq!(stat_op, "HOMOLOGATED");
+
+        // 4. auditor -> AUDITOR (literal 'auditor')
+        let (orig_aud, canon_aud, stat_aud): (String, String, String) = conn.query_row(
+            "SELECT original_role_value, canonical_role_assigned, transformation_status FROM user_role_history_log WHERE user_id = 'usr-aud-001'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(orig_aud, "auditor", "Debe conservarse el valor literal 'auditor'");
+        assert_eq!(canon_aud, "AUDITOR");
+        assert_eq!(stat_aud, "HOMOLOGATED");
+
+        // 5. Cuentas en cuarentena (QUARANTINED)
+        let quarantined_logged: i64 = conn.query_row(
+            "SELECT COUNT(1) FROM user_role_history_log WHERE transformation_status = 'QUARANTINED'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(quarantined_logged, 3, "Deben figurar 3 cuentas en estado QUARANTINED");
+
+        // 6. Preservación de sesiones tras desactivar usuario (is_active = 0 no borra sesiones)
+        conn.execute(
+            "INSERT INTO user_sessions (id, user_id, session_token_hash, expires_at_utc, idle_expires_at_utc)
+             VALUES ('sess-pres-01', 'usr-op-001', 'hash_sha256_op_001', '2026-11-25T18:00:00Z', '2026-11-25T10:15:00Z')",
+            [],
+        ).unwrap();
+
+        // Desactivar el usuario normalmente
+        conn.execute("UPDATE users SET is_active = 0 WHERE id = 'usr-op-001'", []).unwrap();
+
+        let sess_count_after_deact: i64 = conn.query_row(
+            "SELECT COUNT(1) FROM user_sessions WHERE user_id = 'usr-op-001'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(sess_count_after_deact, 1, "La desactivación lógica de usuario conserva intactos sus registros de sesiones");
     }
 }
