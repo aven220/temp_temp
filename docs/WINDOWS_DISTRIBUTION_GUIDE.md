@@ -1,4 +1,4 @@
-# Guía Definitiva de Distribución, Instalación y Persistencia en Windows
+# Guía Definitiva de Distribución, Persistencia y Apagado Seguro en Windows
 ## TEMPERA — Sistema de Control de Temperaturas
 
 ---
@@ -9,121 +9,120 @@
 - **Arquitectura de Procesador:** x86_64 (Intel o AMD de 64 bits).
 - **Memoria RAM:** Mínimo 2 GB (Recomendado: 4 GB o superior).
 - **Espacio en Disco:**
-  - Archivos de aplicación: ~30 MB en disco tras instalación.
-  - Base de datos y respaldos locales: 50 MB a 500 MB (dependiendo del volumen histórico de registros y respaldos).
-- **Privilegios de Usuario:** **Usuario Estándar** (No requiere elevación ni contraseña de Administrador para su instalación gracias al modo `currentUser`).
-- **Componente WebView2:** Microsoft Edge WebView2 Runtime (Preinstalado de fábrica en Windows 11 y Windows 10 actualizado).
+  - Binarios de la aplicación: ~30 MB tras instalación.
+  - Base de datos y respaldos locales: 50 MB a 500 MB (dependiendo del volumen histórico).
+- **Privilegios:** **Usuario Estándar** (No requiere elevación ni contraseña de Administrador).
+- **Componente WebView2:** Microsoft Edge WebView2 Runtime (preinstalado de fábrica en Windows 11 y Windows 10 actualizado).
 
 ---
 
-### 2. Configuración NSIS y Modo de Instalación
-
-El instalador ejecutable `.exe` utiliza **NSIS (Nullsoft Scriptable Install System)** configurado de la siguiente manera:
-
-- **Modo de Instalación (`installMode: "currentUser"`):**
-  - Instala la aplicación en el espacio del usuario actual:
-    ```text
-    %LOCALAPPDATA%\Programs\TEMPERA\
-    (C:\Users\<Usuario>\AppData\Local\Programs\TEMPERA\)
-    ```
-  - **Cero solicitudes de UAC:** Al no requerir permisos de máquina global (`perMachine`), no salta la ventana de control de cuentas de usuario pidiendo contraseña de administrador. Cualquier operador o técnico puede instalar TEMPERA en su estación de trabajo.
-- **Accesos Directos Generados Automáticamente:**
-  - **Menú Inicio:** `%APPDATA%\Microsoft\Windows\Start Menu\Programs\TEMPERA\TEMPERA.lnk`
-  - **Escritorio:** `%USERPROFILE%\Desktop\TEMPERA.lnk`
-- **Desinstalador Registrado:**
-  - Registrado en la ruta oficial de Windows: `Configuración > Aplicaciones > Aplicaciones instaladas` o `Panel de control > Programas y características`.
-  - Archivo desinstalador: `%LOCALAPPDATA%\Programs\TEMPERA\Uninstall TEMPERA.exe`.
-
----
-
-### 3. Estrategia de WebView2: Instalación Con y Sin Internet
+### 2. Decisión Arquitectónica sobre Ubicación de Persistencia (%LOCALAPPDATA%)
 
 > [!IMPORTANT]
-> Aclaración técnica rigurosa: `embedBootstrapper` NO es una instalación 100% autónoma si el equipo carece de WebView2 y está sin Internet.
+> Se trasladó formalmente la base de datos SQLite activa a **Local AppData (`%LOCALAPPDATA%`)**, abandonando el uso de Roaming AppData (`%APPDATA%`).
 
-El asistente de instalación de Microsoft (Bootstrapper), incluso si se embebe dentro del instalador, es únicamente un cargador que intenta conectarse a los servidores de Microsoft para descargar los archivos de WebView2.
+#### Fundamentación Técnica:
+1. **Peligro de Corrupción por Perfiles Móviles (Roaming Profiles):**
+   En redes corporativas, clínicas y hospitalarias con Active Directory o sincronización de carpetas de usuario, Windows copia el contenido de Roaming AppData a través de la red durante el inicio y cierre de sesión.
+2. **Archivos de Memoria Compartida SQLite (WAL / SHM):**
+   SQLite en modo WAL utiliza archivos de memoria compartida (`.db-shm`) y logs de transacciones (`.db-wal`). Sincronizar estos archivos en red produce bloqueos de archivo (`file locked`), desincronización de índices y **corrupción irreversible de la base de datos**.
+3. **Alineación con Estándares de Microsoft y SQLite:**
+   Por directiva técnica de Microsoft, las bases de datos transaccionales locales deben residir en `%LOCALAPPDATA%`, que es un directorio estrictamente local a la máquina física y **nunca se sincroniza por red**.
 
-Por esta razón, se establecen dos escenarios operativos:
+#### Rutas Efectivas en Windows:
+- **Base de Datos Activa:**
+  ```text
+  %LOCALAPPDATA%\com.tempera.control\tempera\tempera_data.db
+  (C:\Users\<Usuario>\AppData\Local\com.tempera.control\tempera\tempera_data.db)
+  ```
+- **Copias de Seguridad Automáticas:**
+  ```text
+  %LOCALAPPDATA%\com.tempera.control\tempera\backups\
+  ```
+- **Binarios del Programa (Instalación):**
+  ```text
+  %LOCALAPPDATA%\Programs\TEMPERA\
+  ```
 
-#### Escenario 1: Equipos con Windows 10/11 Estándar (Instalación Habitual)
-- En Windows 11 y en Windows 10 con actualizaciones regulares (versión 21H1 en adelante), el **WebView2 Evergreen Runtime ya viene instalado como componente nativo del sistema operativo** en `C:\Program Files (x86)\Microsoft\EdgeWebView\Application`.
-- En este escenario, TEMPERA se instala y ejecuta **completamente offline sin necesidad de descargar nada**, utilizando el runtime preexistente de Windows.
-
-#### Escenario 2: Equipos Sin Internet y Sin WebView2 Preinstalado (Entornos Air-Gapped / Aislados)
-- Si una computadora antigua con Windows 10 no tiene WebView2 y está completamente desconectada de Internet, el bootstrapper no podrá descargar los componentes.
-- **Procedimiento de Despliegue Autónomo:**
-  1. En un equipo con conexión a red, descargar el instalador oficial independiente de Microsoft:
-     **Microsoft Edge WebView2 Evergreen Standalone Installer (x64)** (~140 MB).
-     URL oficial de Microsoft: `https://developer.microsoft.com/en-us/microsoft-edge/webview2/` (sección *Standalone Installer x64*).
-  2. Copiar el instalador `MicrosoftEdgeWebView2RuntimeInstallerX64.exe` y el instalador `TEMPERA_0.1.0_x64-setup.exe` en una memoria USB.
-  3. En la máquina sin conexión, ejecutar primero `MicrosoftEdgeWebView2RuntimeInstallerX64.exe` (se instala en modo silencioso o asistido).
-  4. Ejecutar seguidamente `TEMPERA_0.1.0_x64-setup.exe`.
-  5. TEMPERA detectará el WebView2 recién aprovisionado y arrancará de forma inmediata sin solicitar conexión a Internet.
+#### Protocolo de Migración Idempotente y Seguro:
+Si una versión previa utilizaba Roaming AppData, la función `migrate_storage_if_needed`:
+1. Comprueba si la base en Local AppData ya existe. Si existe, no hace nada (idempotente).
+2. Si no existe en Local y se detecta una base previa en Roaming:
+   - Ejecuta `PRAGMA integrity_check` sobre la base de Roaming. Si no es `"ok"`, aborta la migración sin tocar datos.
+   - Copia el archivo a Local AppData.
+   - Ejecuta `PRAGMA integrity_check` sobre la copia en Local.
+   - Si la copia es íntegra, renombra la original en Roaming a `.migrated_to_local.bak` como respaldo histórico de seguridad.
+   - Si la copia falla, revierte la operación y conserva la original intacta.
 
 ---
 
-### 4. Persistencia Real de Datos, Respaldos y Migraciones
+### 3. Eliminación de la Condición de Carrera en SQLite (TOCTOU)
 
-La aplicación separa tajantemente el código ejecutable de los datos persistentes del usuario mediante las APIs nativas de directorios de Tauri (`app.path().app_data_dir()`), evitando cualquier ruta fija o dependiente de la máquina de desarrollo.
+Para evitar que una operación intente escribir en SQLite después de que el usuario haya solicitado el cierre de la aplicación:
 
-- **Ruta Real de la Base de Datos SQLite:**
-  ```text
-  %APPDATA%\com.tempera.control\tempera\tempera_data.db
-  (C:\Users\<Usuario>\AppData\Roaming\com.tempera.control\tempera\tempera_data.db)
-  ```
-- **Ruta Real de las Copias de Seguridad:**
-  ```text
-  %APPDATA%\com.tempera.control\tempera\backups\
-  (C:\Users\<Usuario>\AppData\Roaming\com.tempera.control\tempera\backups\)
-  ```
-
-#### Comportamiento Auditado ante Operaciones del Ciclo de Vida:
-1. **Actualización de Software:**
-   Al instalar una versión superior (ej. `0.1.1` sobre `0.1.0`), el instalador NSIS sobreescribe los archivos ejecutables en `%LOCALAPPDATA%\Programs\TEMPERA\`. El directorio de datos en `%APPDATA%\com.tempera.control` **permanece intocado**. Al abrir la nueva versión, el módulo `migrations.rs` ejecuta las migraciones incrementales pendientes de forma atómica dentro de una transacción SQLite (`tx.commit()`), preservando todos los registros históricos.
-2. **Desinstalación del Software:**
-   El desinstalador de NSIS remueve exclusivamente los archivos creados durante la instalación en `%LOCALAPPDATA%\Programs\TEMPERA` y los accesos directos. **El desinstalador NO elimina el directorio `%APPDATA%\com.tempera.control`**. La base de datos histórica y sus respaldos se conservan para auditorías sanitarias o reinstalaciones futuras.
-3. **Cierre Controlado y Protección contra Corrupción (WAL Checkpoint):**
-   Al seleccionar *"Cerrar aplicación"* desde la bandeja del sistema, la aplicación:
-   - Activa el flag atómico `is_closing = true`, rechazando de inmediato cualquier nueva operación de escritura.
-   - Adquiere el mutex de la conexión, esperando que finalice cualquier transacción activa.
-   - Ejecuta `PRAGMA wal_checkpoint(TRUNCATE)` y verifica que `busy == 0`.
-   - Vuelca todas las páginas de memoria y trunca el archivo `-wal` a cero bytes antes de invocar `app.exit(0)`.
-   - Esto evita archivos WAL huérfanos o bases de datos corruptas por apagado repentino.
+1. **Guardián `with_write_conn`:**
+   Toda operación de escritura (`record_temperature`, `trigger_backup`, etc.) debe pasar obligatoriamente por el guardián:
+   ```rust
+   pub fn with_write_conn<F, R>(&self, f: F) -> Result<R, TemperaError>
+   ```
+   Dentro de este método, se adquiere primero el candado del mutex de la conexión y, **ya dentro de la sección crítica**, se comprueba si `is_closing == true`.
+   Si el cierre ya comenzó, la escritura se rechaza de inmediato con un error descriptivo.
+2. **Sincronización Atómica en `safe_shutdown`:**
+   El método de apagado activa `is_closing.store(true)` y seguidamente adquiere el mismo candado de la conexión. De este modo:
+   - Cualquier transacción que ya estaba en curso finaliza de forma segura antes de que el apagado continúe.
+   - Ninguna nueva transacción puede iniciar porque `with_write_conn` comprueba el flag dentro del mismo cerrojo.
+   - Es imposible que ocurran escrituras concurrentes no sincronizadas durante el checkpoint.
 
 ---
 
-### 5. Advertencias de Microsoft Defender SmartScreen
+### 4. Política de Fallos ante el Apagado (`safe_shutdown`)
+
+El método `safe_shutdown()` evalúa rigurosamente el resultado de `PRAGMA wal_checkpoint(TRUNCATE)` que retorna `(busy, log_frames, checkpointed_frames)`:
+
+```rust
+pub enum ShutdownReport {
+    Success { busy: i32, log_frames: i32, checkpointed_frames: i32 },
+    BusyTimeout { busy: i32, log_frames: i32, checkpointed_frames: i32, attempts: u32 },
+    DatabaseError(String),
+}
+```
+
+- **Caso 1: `Success` (busy == 0):**
+  Todas las páginas del WAL fueron trasladadas al archivo principal `.db` y el WAL se truncó a 0 bytes. La aplicación registra el éxito y finaliza con `app.exit(0)`.
+- **Caso 2: `BusyTimeout` (busy == 1 tras 5 intentos con backoff):**
+  Indica que persistieron lectores activos impidiendo el truncado completo. La aplicación registra una advertencia técnica detallada con el número de frames pendientes. Debido a que el WAL de SQLite es tolerante a fallos (*crash-safe*), los datos no se pierden y SQLite los recuperará automáticamente en la próxima apertura. La aplicación procede al cierre con `app.exit(0)`.
+- **Caso 3: `DatabaseError`:**
+  Fallo crítico en el motor SQLite (ej. fallo de I/O de disco). Se registra el error técnico y se finaliza con `app.exit(1)`.
+- **Eliminación de `PRAGMA optimize` en el shutdown:** No se ejecuta optimize durante el apagado para evitar retrasos innecesarios o bloqueos adicionales.
+
+---
+
+### 5. Análisis de Modalidades de WebView2
+
+| Modalidad | Tamaño Instalador | Requiere Red en Instalación | Escenario de Uso Recomendado |
+| :--- | :--- | :--- | :--- |
+| **`embedBootstrapper` (Predeterminada)** | ~10 MB - 12 MB | Solo si la PC no tiene WebView2 | **Equipos estándar con Windows 10/11**, donde WebView2 ya viene preinstalado de fábrica en el sistema operativo. |
+| **`offlineInstaller` (Monolítica)** | ~160 MB - 180 MB | **No** (100% desconectado) | **Equipos clínicos totalmente aislados de la red (air-gapped)** que corran versiones antiguas de Windows 10 sin actualizar. |
 
 > [!WARNING]
-> La adquisición de un certificado de firma digital comercial (OV o EV) NO garantiza que SmartScreen deje de mostrar advertencias de forma automática.
-
-1. **Estado Actual (Sin Firma Digital):**
-   - Al ejecutar el instalador en Windows 10/11 por primera vez, SmartScreen mostrará la ventana azul preventiva: *"Windows protegió su PC — Microsoft Defender SmartScreen impidió el inicio de una aplicación no reconocida"*.
-   - **Flujo de Ejecución:** El usuario debe pulsar en el enlace **"Más información"** y luego en el botón **"Ejecutar de todas formas"**.
-2. **Realidad de los Certificados de Firma de Código:**
-   - SmartScreen se basa en un **sistema de reputación algorítmica** basado en la telemetría de Windows Defender.
-   - Un certificado nuevo (sea OV o EV) comienza con reputación cero; la advertencia solo desaparece gradualmente a medida que múltiples computadores en el mundo descargan y ejecutan la aplicación sin reportar comportamiento malicioso.
-3. **Procedimiento para Firmar en Producción:**
-   - Adquirir un certificado de firma de código con soporte SHA-256.
-   - Firmar el instalador `.exe` resultante con la herramienta oficial `signtool.exe`:
-     ```cmd
-     signtool sign /tr http://timestamp.digicert.com /td sha256 /fd sha256 /a /sha1 <HUELLA_DEL_CERTIFICADO> TEMPERA_0.1.0_x64-setup.exe
-     ```
+> Recordatorio: `embedBootstrapper` NO es autónomo en un equipo que carezca de WebView2 y no tenga conexión a Internet. Para ese caso, se debe usar la modalidad `offlineInstaller` o preinstalar el archivo oficial `MicrosoftEdgeWebView2RuntimeInstallerX64.exe` (140 MB) desde una memoria USB.
 
 ---
 
-### 6. Verificación Posterior a la Instalación
+### 6. Configuración NSIS Auditada
 
-Para comprobar que TEMPERA quedó correctamente instalada en Windows:
+- **`installMode: "currentUser"`:**
+  - Instala en `%LOCALAPPDATA%\Programs\TEMPERA`.
+  - No requiere permisos de administrador ni salta ventana de UAC.
+  - Desinstalador registrado en el Panel de Control del usuario.
+- **Persistencia en Desinstalación:**
+  - La desinstalación remueve `%LOCALAPPDATA%\Programs\TEMPERA` y accesos directos.
+  - **No toca** `%LOCALAPPDATA%\com.tempera.control`, preservando intactos la base de datos histórica y los respaldos.
 
-1. **Verificación de Accesos Directos:**
-   - Comprobar que existe el acceso directo **TEMPERA** en el Escritorio con su icono corporativo.
-   - Abrir el Menú Inicio, escribir `TEMPERA` y presionar Enter.
-2. **Verificación de Ejecución Limpia:**
-   - Constatar que la ventana gráfica de TEMPERA se abre de forma inmediata y que **no aparece ninguna consola negra de comandos (CMD)** gracias a `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`.
-3. **Verificación de la Bandeja del Sistema:**
-   - Al presionar el botón `X` de la ventana superior derecha, la ventana se oculta y el icono de TEMPERA continúa visible en la bandeja del sistema junto al reloj.
-   - Al hacer clic en el icono de la bandeja, la ventana se restaura al frente.
-4. **Verificación de Persistencia Física:**
-   - Abrir el Explorador de Windows y navegar a `%APPDATA%\com.tempera.control\tempera`.
-   - Verificar la existencia del archivo de base de datos `tempera_data.db`.
+---
+
+### 7. Realidad de Windows SmartScreen y Firma Digital
+
+- La falta de certificado de firma de código digital dispara la advertencia azul preventiva de SmartScreen ("Editor no reconocido").
+- **Un certificado nuevo (OV o EV) NO elimina mágicamente la advertencia:** SmartScreen utiliza un modelo de reputación acumulativa basado en telemetría de descargas de Microsoft Defender.
+- Para ejecutar la aplicación: hacer clic en *"Más información"* -> *"Ejecutar de todas formas"*.

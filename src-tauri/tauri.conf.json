@@ -40,13 +40,11 @@
       "icons/icon.ico"
     ],
     "copyright": "Copyright © 2026 TEMPERA. Todos los derechos reservados.",
-    "category": "MedicalBusinessSystem",
+    "category": "Medical",
     "shortDescription": "TEMPERA - Sistema de Control y Auditoría de Temperaturas",
     "longDescription": "Aplicación de escritorio para la administración, supervisión continua, auditoría y trazabilidad térmica de equipos de refrigeración.",
     "windows": {
-      "certificateThumbprint": null,
       "digestAlgorithm": "sha256",
-      "timestampUrl": "",
       "nsis": {
         "installMode": "currentUser",
         "languages": ["Spanish"],

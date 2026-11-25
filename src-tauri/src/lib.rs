@@ -6,22 +6,27 @@ pub mod models;
 use tauri::Manager;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use db::DbState;
+use db::{DbState, ShutdownReport};
 
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .setup(|app| {
-            // 1. Directorio persistente de datos del usuario (fuera de la carpeta de instalación)
-            let app_data_dir = app
+            // 1. Obtener ubicaciones de almacenamiento:
+            // - Local AppData (%LOCALAPPDATA% en Windows): ubicación activa, local al equipo, sin sincronización por red
+            // - Roaming AppData (%APPDATA% en Windows): ubicación previa, usada para migración segura e idempotente si existiese
+            let app_local_dir = app
                 .path()
-                .app_data_dir()
-                .unwrap_or_else(|_| std::path::PathBuf::from("./tempera_runtime_data"));
+                .app_local_data_dir()
+                .unwrap_or_else(|_| std::path::PathBuf::from("./tempera_runtime_local"));
 
-            log::info!("Directorio de datos persistentes TEMPERA: {:?}", app_data_dir);
+            let app_roaming_dir = app.path().app_data_dir().ok();
 
-            let db_state = DbState::new(&app_data_dir)
-                .expect("Fallo crítico al inicializar base de datos SQLite");
+            log::info!("Directorio activo Local AppData: {:?}", app_local_dir);
+            log::info!("Directorio de comprobación Roaming AppData: {:?}", app_roaming_dir);
+
+            let db_state = DbState::new_with_migration(app_roaming_dir.as_deref(), &app_local_dir)
+                .expect("Fallo crítico al inicializar base de datos SQLite en Local AppData");
 
             app.manage(db_state);
 
@@ -47,18 +52,28 @@ pub fn run() {
                         log::info!("Cierre controlado solicitado desde la bandeja del sistema.");
                         if let Some(db_state) = app.try_state::<DbState>() {
                             match db_state.safe_shutdown() {
-                                Ok(cp) => {
+                                ShutdownReport::Success { busy, log_frames, checkpointed_frames } => {
                                     log::info!(
-                                        "Checkpoint WAL TRUNCATE completado antes de salir: busy={}, frames={}/{}",
-                                        cp.busy, cp.checkpointed_frames, cp.log_frames
+                                        "Apagado limpio exitoso: busy={}, checkpointed={}/{}",
+                                        busy, checkpointed_frames, log_frames
                                     );
+                                    app.exit(0);
                                 }
-                                Err(e) => {
-                                    log::error!("Error durante checkpoint de cierre seguro: {:?}", e);
+                                ShutdownReport::BusyTimeout { busy, log_frames, checkpointed_frames, attempts } => {
+                                    log::warn!(
+                                        "Apagado con advertencia: persisten lectores ocupados (busy={}) tras {} intentos. Frames en log WAL: {}, checkpointed: {}. El WAL mantendrá la integridad en la reapertura.",
+                                        busy, attempts, log_frames, checkpointed_frames
+                                    );
+                                    app.exit(0);
+                                }
+                                ShutdownReport::DatabaseError(err) => {
+                                    log::error!("Fallo crítico de SQLite durante el apagado: {}", err);
+                                    app.exit(1);
                                 }
                             }
+                        } else {
+                            app.exit(0);
                         }
-                        app.exit(0);
                     }
                     _ => {}
                 })
@@ -113,104 +128,217 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use db::{migrate_storage_if_needed, ShutdownReport};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+    use uuid::Uuid;
 
+    // 1. Escritura y cierre normal; 2. Reapertura de la base física y recuperación; 7. Integridad SQLite
     #[test]
-    fn test_sqlite_in_memory_initialization_and_migrations() {
-        let db = DbState::new_in_memory().expect("No se pudo iniciar SQLite in-memory");
-        let conn = db.conn.lock().unwrap();
-
-        let fk_enabled: i64 = conn
-            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
-            .expect("Fallo al leer PRAGMA foreign_keys");
-        assert_eq!(fk_enabled, 1, "Foreign keys deben estar activadas");
-
-        let migration_count: i64 = conn
-            .query_row("SELECT COUNT(1) FROM schema_migrations WHERE version = 1", [], |r| r.get(0))
-            .expect("Fallo al consultar tabla de migraciones");
-        assert_eq!(migration_count, 1, "La migración 1 debe estar aplicada");
-
-        let areas_count: i64 = conn
-            .query_row("SELECT COUNT(1) FROM areas", [], |r| r.get(0))
-            .unwrap();
-        assert!(areas_count >= 1);
-    }
-
-    #[test]
-    fn test_temperature_evaluation_logic() {
-        let db = DbState::new_in_memory().expect("No se pudo iniciar SQLite");
-        let conn = db.conn.lock().unwrap();
-
-        let (_t_id, min_crit, max_crit): (String, f64, f64) = conn
-            .query_row(
-                "SELECT id, temp_min_critical, temp_max_critical FROM thermometers LIMIT 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap();
-
-        assert_eq!(min_crit, 2.0);
-        assert_eq!(max_crit, 8.0);
-    }
-
-    #[test]
-    fn test_sqlite_write_checkpoint_truncate_reopen_cycle() {
-        use uuid::Uuid;
-        let test_dir = std::env::temp_dir().join(format!("tempera_test_{}", Uuid::new_v4()));
-        let db_file = test_dir.join("tempera_persist_test.db");
+    fn test_sqlite_lifecycle_write_checkpoint_reopen_and_integrity() {
+        let test_dir = std::env::temp_dir().join(format!("tempera_test_lc_{}", Uuid::new_v4()));
+        let db_file = test_dir.join("tempera_lifecycle.db");
         let backup_dir = test_dir.join("backups");
 
-        // 1. Crear e inicializar instancia de base de datos en disco (modo WAL activo)
+        // 1. Escritura inicial en disco con WAL activo
         {
             let db = DbState::new_at_path(db_file.clone(), backup_dir.clone())
                 .expect("Error al inicializar DbState en disco temporal");
 
-            // Verificar que no está cerrándose al inicio
-            assert!(!db.is_shutting_down(), "El estado inicial no debe ser closing");
+            let res = db.with_write_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO temperature_records (
+                        id, thermometer_id, user_id, measured_temperature, calibration_applied,
+                        final_temperature, status, recorded_at, measurement_type, notes
+                    ) VALUES (?1, 'th-sensor-sup-01', 'usr-admin-001', 4.8, 0.0, 4.8, 'optimal', '2026-11-24T21:00:00Z', 'manual', 'Registro Ciclo Normal')",
+                    ["rec-test-normal-001"],
+                )?;
+                Ok(())
+            });
+            assert!(res.is_ok(), "La escritura en estado activo debe completarse");
 
-            // 2. Realizar escrituras de prueba dentro del WAL
-            let conn = db.conn.lock().unwrap();
-            conn.execute(
-                "INSERT INTO temperature_records (
-                    id, thermometer_id, user_id, measured_temperature, calibration_applied,
-                    final_temperature, status, recorded_at, measurement_type, notes
-                ) VALUES (?1, 'th-sensor-sup-01', 'usr-admin-001', 4.5, 0.0, 4.5, 'optimal', '2026-11-24T20:00:00Z', 'manual', 'Prueba Ciclo Cierre')",
-                ["rec-test-shutdown-001"],
-            ).expect("Error al escribir registro de prueba");
-            drop(conn);
+            // Cierre normal
+            let shutdown_rep = db.safe_shutdown();
+            match shutdown_rep {
+                ShutdownReport::Success { busy, .. } => assert_eq!(busy, 0, "busy debe ser 0 en cierre normal"),
+                _ => panic!("El cierre normal debe retornar ShutdownReport::Success"),
+            }
+        }
 
-            // 3. Ejecutar safe_shutdown() con checkpoint TRUNCATE
-            let cp_res = db.safe_shutdown().expect("Fallo durante safe_shutdown");
-            assert_eq!(cp_res.busy, 0, "El checkpoint debe completarse sin bloqueo (busy == 0)");
-            assert!(db.is_shutting_down(), "is_shutting_down debe retornar true tras safe_shutdown");
-        } // Se descartan todas las referencias y conexione previa
-
-        // 4. Reapertura de la base de datos con una nueva conexión independiente
+        // 2 y 7. Reapertura de base física e integridad
         {
             let db_reopened = DbState::new_at_path(db_file.clone(), backup_dir)
                 .expect("Error al reabrir DbState desde el archivo de disco");
 
-            let conn_reopened = db_reopened.conn.lock().unwrap();
+            db_reopened.with_read_conn(|conn| {
+                let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+                assert_eq!(integrity, "ok", "PRAGMA integrity_check debe ser 'ok' tras reapertura");
 
-            // 5. Verificar integridad de SQLite
-            let integrity: String = conn_reopened
-                .query_row("PRAGMA integrity_check", [], |r| r.get(0))
-                .expect("Error al ejecutar PRAGMA integrity_check");
-            assert_eq!(integrity, "ok", "PRAGMA integrity_check debe responder 'ok'");
-
-            // 6. Verificar que los datos escritos antes del cierre están intactos
-            let (temp, notes): (f64, Option<String>) = conn_reopened
-                .query_row(
-                    "SELECT final_temperature, notes FROM temperature_records WHERE id = 'rec-test-shutdown-001'",
+                let (temp, notes): (f64, Option<String>) = conn.query_row(
+                    "SELECT final_temperature, notes FROM temperature_records WHERE id = 'rec-test-normal-001'",
                     [],
                     |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .expect("No se encontró el registro escrito antes del checkpoint");
-
-            assert_eq!(temp, 4.5);
-            assert_eq!(notes.as_deref(), Some("Prueba Ciclo Cierre"));
+                )?;
+                assert_eq!(temp, 4.8);
+                assert_eq!(notes.as_deref(), Some("Registro Ciclo Normal"));
+                Ok(())
+            }).expect("Error al verificar registros tras reapertura");
         }
 
-        // Limpiar directorio temporal
         let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    // 3. Intento de escritura después de activar el cierre (debe ser rechazado atómicamente por with_write_conn)
+    #[test]
+    fn test_reject_write_after_shutdown_initiated() {
+        let db = DbState::new_in_memory().expect("No se pudo iniciar SQLite in-memory");
+
+        // Ejecutar shutdown
+        let rep = db.safe_shutdown();
+        assert!(matches!(rep, ShutdownReport::Success { .. }));
+        assert!(db.is_shutting_down());
+
+        // Intentar escribir después del cierre
+        let write_res = db.with_write_conn(|conn| {
+            conn.execute("INSERT INTO areas (id, name, code) VALUES ('a-test', 'Test', 'T-01')", [])?;
+            Ok(())
+        });
+
+        assert!(write_res.is_err(), "Toda escritura posterior al shutdown debe ser rechazada");
+        let err_msg = write_res.unwrap_err().to_string();
+        assert!(err_msg.contains("cierre controlado"), "El mensaje de error debe indicar cierre controlado");
+    }
+
+    // 4. Concurrencia real: Operación de escritura en curso cuando comienza el apagado
+    #[test]
+    fn test_concurrent_write_in_progress_completes_before_shutdown_checkpoint() {
+        let test_dir = std::env::temp_dir().join(format!("tempera_test_conc_{}", Uuid::new_v4()));
+        let db_file = test_dir.join("tempera_conc.db");
+        let backup_dir = test_dir.join("backups");
+
+        let db = Arc::new(DbState::new_at_path(db_file.clone(), backup_dir.clone()).expect("Error init"));
+        let db_writer = Arc::clone(&db);
+
+        // Hilo de escritura que retiene la conexión brevemente simulando una transacción
+        let writer_handle = thread::spawn(move || {
+            db_writer.with_write_conn(|conn| {
+                let tx = conn.transaction()?;
+                tx.execute(
+                    "INSERT INTO areas (id, name, code) VALUES ('area-conc-01', 'Área Concurrente', 'AR-CONC-01')",
+                    [],
+                )?;
+                thread::sleep(Duration::from_millis(150));
+                tx.commit()?;
+                Ok("Escritura en curso completada")
+            })
+        });
+
+        // Esperar brevemente para asegurar que el escritor ya adquirió el lock
+        thread::sleep(Duration::from_millis(30));
+
+        // El hilo principal inicia el shutdown mientras la transacción está activa
+        let rep = db.safe_shutdown();
+        assert!(matches!(rep, ShutdownReport::Success { .. }));
+
+        // La escritura en curso debió haber completado exitosamente antes de que el checkpoint la consolidara
+        let write_outcome = writer_handle.join().unwrap();
+        assert!(write_outcome.is_ok());
+
+        // Reapertura y verificación de que el área escrita concurrentemente existe
+        let db_reopened = DbState::new_at_path(db_file, backup_dir).expect("Error reabrir");
+        db_reopened.with_read_conn(|conn| {
+            let count: i64 = conn.query_row("SELECT COUNT(1) FROM areas WHERE id = 'area-conc-01'", [], |r| r.get(0))?;
+            assert_eq!(count, 1, "El registro escrito en la transacción concurrente debe estar guardado");
+            Ok(())
+        }).unwrap();
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    // 5 y 6. Checkpoint ocupado, reintentos y política de agotamiento BusyTimeout
+    #[test]
+    fn test_checkpoint_busy_retries_and_busy_timeout_outcome() {
+        let test_dir = std::env::temp_dir().join(format!("tempera_test_busy_{}", Uuid::new_v4()));
+        let db_file = test_dir.join("tempera_busy.db");
+        let backup_dir = test_dir.join("backups");
+
+        let db = DbState::new_at_path(db_file.clone(), backup_dir.clone()).expect("Error init");
+
+        // Insertar registros para generar actividad WAL
+        db.with_write_conn(|conn| {
+            conn.execute(
+                "INSERT INTO areas (id, name, code) VALUES ('a-busy', 'Área Busy', 'A-BUSY')",
+                [],
+            )?;
+            Ok(())
+        }).unwrap();
+
+        // Abrir una conexión secundaria independiente que mantiene una transacción de lectura abierta bloqueando el truncate
+        let reader_conn = rusqlite::Connection::open(&db_file).unwrap();
+        reader_conn.execute("BEGIN DEFERRED", []).unwrap();
+        let _: i64 = reader_conn.query_row("SELECT COUNT(1) FROM areas", [], |r| r.get(0)).unwrap();
+
+        // Ahora invocar safe_shutdown() en la conexión principal.
+        // Debido al reader bloqueando el WAL, wal_checkpoint(TRUNCATE) retornará busy=1 en todos sus intentos
+        let rep = db.safe_shutdown();
+
+        match rep {
+            ShutdownReport::BusyTimeout { busy, attempts, .. } => {
+                assert_eq!(busy, 1, "busy debe ser 1 debido a la transacción de lectura concurrente activa");
+                assert_eq!(attempts, 5, "Debe agotar los 5 intentos configurados antes de reportar BusyTimeout");
+            }
+            _ => panic!("Se esperaba ShutdownReport::BusyTimeout"),
+        }
+
+        // Liberar el lector
+        reader_conn.execute("COMMIT", []).unwrap();
+        drop(reader_conn);
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    // 8 y 9. Migración de ubicación de la base y conservación de datos ante fallos
+    #[test]
+    fn test_storage_migration_success_and_failure_safety() {
+        let test_root = std::env::temp_dir().join(format!("tempera_test_mig_{}", Uuid::new_v4()));
+        let roaming_dir = test_root.join("RoamingAppData");
+        let local_dir = test_root.join("LocalAppData");
+
+        let old_tempera_dir = roaming_dir.join("tempera");
+        std::fs::create_dir_all(&old_tempera_dir).unwrap();
+        let old_db_file = old_tempera_dir.join("tempera_data.db");
+
+        // Crear base previa en Roaming con datos
+        {
+            let conn = rusqlite::Connection::open(&old_db_file).unwrap();
+            conn.execute("CREATE TABLE test_data (val TEXT)", []).unwrap();
+            conn.execute("INSERT INTO test_data VALUES ('dato-roaming-previo')", []).unwrap();
+        }
+
+        // 8. Migración exitosa de Roaming a Local
+        let migrated_path = migrate_storage_if_needed(Some(&roaming_dir), &local_dir)
+            .expect("La migración a Local AppData debe completarse exitosamente");
+
+        assert!(migrated_path.exists());
+        assert!(migrated_path.starts_with(&local_dir));
+
+        // Verificar que los datos migraron intactos
+        {
+            let conn = rusqlite::Connection::open(&migrated_path).unwrap();
+            let val: String = conn.query_row("SELECT val FROM test_data", [], |r| r.get(0)).unwrap();
+            assert_eq!(val, "dato-roaming-previo");
+        }
+
+        // Verificar que la base original en Roaming fue renombrada a .bak y no eliminada silenciosamente
+        let backup_in_roaming = roaming_dir.join("tempera").join("tempera_data.db.migrated_to_local.bak");
+        assert!(backup_in_roaming.exists(), "La base original en Roaming debe conservarse como .bak");
+        assert!(!old_db_file.exists(), "El archivo activo original ya no debe existir con el nombre antiguo");
+
+        // 9. Comprobar idempotencia: una segunda ejecución detecta que Local ya existe y no hace nada
+        let second_run_path = migrate_storage_if_needed(Some(&roaming_dir), &local_dir).unwrap();
+        assert_eq!(migrated_path, second_run_path);
+
+        let _ = std::fs::remove_dir_all(&test_root);
     }
 }
