@@ -92,6 +92,8 @@ CREATE TABLE IF NOT EXISTS temperature_ranges (
     valid_from_utc TEXT NOT NULL,
     valid_to_utc TEXT,
     change_reason TEXT NOT NULL,
+    validation_status TEXT NOT NULL DEFAULT 'FORMALLY_VALIDATED' 
+        CHECK(validation_status IN ('PENDING_VALIDATION', 'FORMALLY_VALIDATED', 'SUPERSEDED')),
     created_by_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
     created_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
     CHECK(min_critical_temp <= min_warning_temp AND min_warning_temp < max_warning_temp AND max_warning_temp <= max_critical_temp)
@@ -249,7 +251,7 @@ CREATE TABLE IF NOT EXISTS incidents (
 CREATE TABLE IF NOT EXISTS corrective_actions (
     id TEXT PRIMARY KEY,
     incident_id TEXT NOT NULL REFERENCES incidents(id) ON DELETE RESTRICT,
-    action_type TEXT NOT NULL CHECK(action_type IN ('IMMEDIATE_CONTAINMENT', 'EQUIPMENT_REGULATION', 'PHYSICAL_RELOCATION', 'BIOLOGICAL_DISPOSAL', 'TECHNICAL_MAINTENANCE', 'SENSOR_RECALIBRATION')),
+    action_type TEXT NOT NULL CHECK(action_type IN ('IMMEDIATE_CONTAINMENT', 'EQUIPMENT_REGULATION', 'PHYSICAL_RELOCATION', 'BIOLOGICAL_DISPOSAL', 'TECHNICAL_MAINTENANCE', 'SENSOR_RECALIBRATION', 'HISTORICAL_UNCLASSIFIED')),
     description TEXT NOT NULL,
     executed_by_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
     executed_at_utc TEXT NOT NULL,
@@ -354,7 +356,7 @@ CREATE TABLE IF NOT EXISTS audit_trail (
 -- 22. ARCHIVOS ADJUNTOS EN DISCO (FILE ATTACHMENTS)
 CREATE TABLE IF NOT EXISTS file_attachments (
     id TEXT PRIMARY KEY,
-    entity_type TEXT NOT NULL CHECK(entity_type IN ('calibration_certificate', 'incident_evidence', 'monthly_closure_pdf', 'audit_export')),
+    entity_type TEXT NOT NULL CHECK(entity_type IN ('calibration_certificate', 'incident_evidence', 'monthly_closure_pdf', 'audit_export', 'measurement_reading', 'closure_reopening')),
     entity_id TEXT NOT NULL,
     file_name TEXT NOT NULL,
     mime_type TEXT NOT NULL,
@@ -530,5 +532,42 @@ BEGIN
               AND status = 'CLOSED'
         )
         THEN RAISE(ABORT, 'ERR_PERIOD_CLOSED: Cannot record reading in a closed and locked monthly period.')
+    END;
+END;
+
+-- Inmutabilidad estricta de actas de cierre de versiones mensuales (Hallazgo 07)
+CREATE TRIGGER IF NOT EXISTS trg_closure_versions_no_update
+BEFORE UPDATE ON monthly_closure_versions
+BEGIN
+    SELECT RAISE(ABORT, 'ERR_IMMUTABLE: monthly_closure_versions records are permanently immutable.');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_closure_versions_no_delete
+BEFORE DELETE ON monthly_closure_versions
+BEGIN
+    SELECT RAISE(ABORT, 'ERR_IMMUTABLE: Deletion of monthly_closure_versions records is strictly forbidden.');
+END;
+
+-- Inmutabilidad estricta de eventos de reapertura de cierres (Hallazgo 07)
+CREATE TRIGGER IF NOT EXISTS trg_closure_reopenings_no_update
+BEFORE UPDATE ON closure_reopenings
+BEGIN
+    SELECT RAISE(ABORT, 'ERR_IMMUTABLE: closure_reopenings records are permanently immutable.');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_closure_reopenings_no_delete
+BEFORE DELETE ON closure_reopenings
+BEGIN
+    SELECT RAISE(ABORT, 'ERR_IMMUTABLE: Deletion of closure_reopenings records is strictly forbidden.');
+END;
+
+-- Integridad referencial estricta para adjuntos asociados a lecturas (Hallazgo 10)
+CREATE TRIGGER IF NOT EXISTS trg_file_attachments_reading_fk
+BEFORE INSERT ON file_attachments
+WHEN NEW.entity_type = 'measurement_reading'
+BEGIN
+    SELECT CASE
+        WHEN NOT EXISTS (SELECT 1 FROM measurement_readings WHERE id = NEW.entity_id)
+        THEN RAISE(ABORT, 'ERR_FK_ATTACHMENT: Referenced measurement_readings record does not exist.')
     END;
 END;

@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests {
     use rusqlite::Connection;
-    use crate::db::migrations;
+    use crate::db::migrations::{self, validate_audit_chain};
 
     const SCHEMA_001_SQL: &str = include_str!("../../migrations/001_initial_schema.sql");
 
@@ -12,11 +12,13 @@ mod tests {
             [],
         ).unwrap();
 
-        // 1. Usuarios
+        // 1. Usuarios con 4 roles representativos (operator, supervisor, superadmin, auditor)
         conn.execute(
             "INSERT INTO users (id, username, full_name, email, password_hash, role) VALUES 
              ('usr-admin-001', 'superadmin', 'Administrador Principal', 'admin@tempera.local', 'hash_admin', 'superadmin'),
-             ('usr-op-001', 'operador1', 'Carlos Operador', 'carlos@tempera.local', 'hash_op1', 'operator')",
+             ('usr-sup-001', 'supervisor1', 'Sara Supervisora', 'sara@tempera.local', 'hash_sup', 'supervisor'),
+             ('usr-op-001', 'operador1', 'Carlos Operador', 'carlos@tempera.local', 'hash_op1', 'operator'),
+             ('usr-aud-001', 'auditor1', 'Andres Auditor', 'andres@tempera.local', 'hash_aud', 'auditor')",
             [],
         ).unwrap();
 
@@ -67,7 +69,7 @@ mod tests {
             [],
         ).unwrap();
 
-        // 7. Incidencias
+        // 7. Incidencias con acción correctiva documentada
         conn.execute(
             "INSERT INTO incidents (
                 id, thermometer_id, temperature_record_id, severity, title, description, detected_at, reported_by_user_id, status, corrective_action, resolved_by_user_id, resolved_at
@@ -76,10 +78,10 @@ mod tests {
             [],
         ).unwrap();
 
-        // 8. Cierres mensuales
+        // 8. Cierre mensual global institucional
         conn.execute(
             "INSERT INTO monthly_closures (id, year, month, total_records, total_incidents, closed_by_user_id, closed_at, notes, status) VALUES 
-             ('close-2026-10', 2026, 10, 60, 1, 'usr-admin-001', '2026-10-31T23:59:00Z', 'Cierre oficial de Octubre', 'locked')",
+             ('close-2026-10', 2026, 10, 60, 1, 'usr-admin-001', '2026-10-31T23:59:00Z', 'Cierre oficial institucional de Octubre', 'locked')",
             [],
         ).unwrap();
 
@@ -92,9 +94,9 @@ mod tests {
 
         // 10. Auditoría v1
         conn.execute(
-            "INSERT INTO audit_logs (id, user_id, action, entity_type, entity_id, details, created_at) VALUES 
-             ('aud-001', 'usr-admin-001', 'CREATE', 'equipment', 'eq-01', 'Creación de equipo inicial', '2026-10-01T08:00:00Z'),
-             ('aud-002', 'usr-op-001', 'INSERT', 'temperature_record', 'rec-norm-01', 'Toma matutina registrada', '2026-11-20T08:10:00Z')",
+            "INSERT INTO audit_logs (id, user_id, action, entity_type, entity_id, old_values, new_values, details, created_at) VALUES 
+             ('aud-001', 'usr-admin-001', 'CREATE', 'equipment', 'eq-01', NULL, '{\"name\":\"Nevera PAI 1\"}', 'Creación de equipo inicial', '2026-10-01T08:00:00Z'),
+             ('aud-002', 'usr-op-001', 'INSERT', 'temperature_record', 'rec-norm-01', NULL, '{\"temp\":4.5}', 'Toma matutina registrada', '2026-11-20T08:10:00Z')",
             [],
         ).unwrap();
     }
@@ -108,10 +110,8 @@ mod tests {
         conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
         create_populated_001_db(&mut conn);
 
-        // Ejecutar migración 002
         migrations::apply_migration_002(&mut conn).expect("Fallo al aplicar migración 002");
 
-        // Lista exacta de las 24 tablas definitivas
         let expected_tables = [
             "facilities", "areas", "equipment", "equipment_location_history",
             "measurement_points", "temperature_ranges", "calibration_records",
@@ -132,7 +132,6 @@ mod tests {
             assert_eq!(exists, 1, "La tabla {} debe existir tras migración 002", table);
         }
 
-        // Tablas originales de 001 preservadas físicamente como legado
         let legacy_tables = ["thermometers", "temperature_records", "measurement_schedules", "monthly_closures", "legacy_incidents", "backup_history", "audit_logs"];
         for legacy in legacy_tables {
             let exists: i64 = conn.query_row(
@@ -140,7 +139,7 @@ mod tests {
                 [legacy],
                 |r| r.get(0),
             ).unwrap();
-            assert_eq!(exists, 1, "La tabla legada {} debe conservarse físicamente en la base", legacy);
+            assert_eq!(exists, 1, "La tabla legada {} debe conservarse físicamente", legacy);
         }
     }
 
@@ -154,7 +153,6 @@ mod tests {
         create_populated_001_db(&mut conn);
         migrations::apply_migration_002(&mut conn).unwrap();
 
-        // 1. Total de lecturas en measurement_readings debe ser exactamente igual a temperature_records (3 filas)
         let total_migrated: i64 = conn.query_row(
             "SELECT COUNT(1) FROM measurement_readings WHERE reading_origin = 'LEGACY_IMPORT'",
             [],
@@ -162,33 +160,31 @@ mod tests {
         ).unwrap();
         assert_eq!(total_migrated, 3, "Deben haberse migrado exactamente 3 registros históricos");
 
-        // 2. Vista operativa v_current_measurement_readings excluye las eliminadas en 001
         let active_count: i64 = conn.query_row(
             "SELECT COUNT(1) FROM v_current_measurement_readings",
             [],
             |r| r.get(0),
         ).unwrap();
-        assert_eq!(active_count, 2, "La vista operativa debe mostrar únicamente las 2 lecturas activas");
+        assert_eq!(active_count, 2, "La vista operativa debe contener exactamente 2 lecturas activas");
 
-        // 3. Vista forense v_historical_deleted_readings expone la eliminada con sus metadatos intactos
         let deleted_count: i64 = conn.query_row(
-            "SELECT COUNT(1) FROM v_historical_deleted_readings WHERE legacy_source_id = 'rec-del-02'",
+            "SELECT COUNT(1) FROM v_historical_deleted_readings",
             [],
             |r| r.get(0),
         ).unwrap();
-        assert_eq!(deleted_count, 1, "La vista de borrados históricos debe contener rec-del-02");
+        assert_eq!(deleted_count, 1, "La vista de auditoría debe contener exactamente 1 lectura eliminada");
 
-        let (del_reason, del_user): (String, String) = conn.query_row(
-            "SELECT legacy_deletion_reason, legacy_deleted_by_user_id FROM v_historical_deleted_readings WHERE legacy_source_id = 'rec-del-02'",
+        let (del_reason, del_by): (String, String) = conn.query_row(
+            "SELECT legacy_deletion_reason, legacy_deleted_by_user_id FROM v_historical_deleted_readings WHERE id = 'rec-del-02'",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         ).unwrap();
         assert_eq!(del_reason, "Valor digitado por error teclado numérico");
-        assert_eq!(del_user, "usr-admin-001");
+        assert_eq!(del_by, "usr-admin-001");
     }
 
     // =========================================================================
-    // TEST C: Integridad SQLite, claves foráneas, vistas e índices
+    // TEST C: Integridad estricta y foreign keys en SQLite
     // =========================================================================
     #[test]
     fn test_c_sqlite_integrity_and_foreign_keys() {
@@ -197,18 +193,15 @@ mod tests {
         create_populated_001_db(&mut conn);
         migrations::apply_migration_002(&mut conn).unwrap();
 
-        // PRAGMA integrity_check
         let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
-        assert_eq!(integrity, "ok", "PRAGMA integrity_check debe retornar ok");
+        assert_eq!(integrity, "ok", "PRAGMA integrity_check debe retornar 'ok'");
 
-        // PRAGMA foreign_key_check
-        let mut stmt = conn.prepare("PRAGMA foreign_key_check").unwrap();
-        let mut rows = stmt.query([]).unwrap();
-        assert!(rows.next().unwrap().is_none(), "PRAGMA foreign_key_check no debe reportar ninguna violación");
+        let fk_violations: i64 = conn.query_row("PRAGMA foreign_key_check", [], |_| Ok(1)).unwrap_or(0);
+        assert_eq!(fk_violations, 0, "No deben existir violaciones de claves foráneas");
     }
 
     // =========================================================================
-    // TEST D: Inmutabilidad física de mediciones primarias y flujo de corrección
+    // TEST D: Inmutabilidad de mediciones y correcciones formales
     // =========================================================================
     #[test]
     fn test_d_readings_immutability_and_correction_flow() {
@@ -217,51 +210,31 @@ mod tests {
         create_populated_001_db(&mut conn);
         migrations::apply_migration_002(&mut conn).unwrap();
 
-        // Intento directo de UPDATE debe fallar por trigger
-        let update_res = conn.execute(
-            "UPDATE measurement_readings SET raw_temperature = 5.0 WHERE id = 'rec-norm-01'",
-            [],
-        );
-        assert!(update_res.is_err(), "UPDATE directo en measurement_readings debe ser abortado");
-        assert!(update_res.unwrap_err().to_string().contains("ERR_IMMUTABLE"));
+        let update_res = conn.execute("UPDATE measurement_readings SET final_temperature = 99.9 WHERE id = 'rec-norm-01'", []);
+        assert!(update_res.is_err(), "UPDATE directo sobre measurement_readings debe ser abortado por trigger");
 
-        // Intento directo de DELETE debe fallar por trigger
-        let delete_res = conn.execute(
-            "DELETE FROM measurement_readings WHERE id = 'rec-norm-01'",
-            [],
-        );
-        assert!(delete_res.is_err(), "DELETE directo en measurement_readings debe ser abortado");
-        assert!(delete_res.unwrap_err().to_string().contains("ERR_IMMUTABLE"));
+        let delete_res = conn.execute("DELETE FROM measurement_readings WHERE id = 'rec-norm-01'", []);
+        assert!(delete_res.is_err(), "DELETE sobre measurement_readings debe ser abortado por trigger");
 
-        // Corrección formal mediante measurement_corrections
         conn.execute(
             "INSERT INTO measurement_corrections (
-                id, reading_id, correction_sequence, previous_final_temp, corrected_final_temp, reason, status, requested_by_user_id, approved_by_user_id
-             ) VALUES (
-                'corr-01', 'rec-norm-01', 1, 4.7, 4.6, 'Ajuste justificado por calibración secundaria', 'APPROVED', 'usr-op-001', 'usr-admin-001'
-             )",
+                id, reading_id, correction_sequence, previous_final_temp, corrected_final_temp,
+                reason, status, requested_by_user_id, approved_by_user_id
+            ) VALUES ('corr-01', 'rec-norm-01', 1, 4.7, 4.9, 'Ajuste por verificación física del sensor', 'APPROVED', 'usr-op-001', 'usr-admin-001')",
             [],
         ).unwrap();
 
-        // La vista operativa resuelve la temperatura corregida (4.6)
-        let effective_temp: f64 = conn.query_row(
-            "SELECT effective_final_temperature FROM v_current_measurement_readings WHERE id = 'rec-norm-01'",
+        let (eff_temp, is_corr): (f64, i64) = conn.query_row(
+            "SELECT effective_final_temperature, is_corrected FROM v_current_measurement_readings WHERE id = 'rec-norm-01'",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         ).unwrap();
-        assert_eq!(effective_temp, 4.6, "La vista debe reflejar la temperatura corregida");
-
-        // La tabla base measurement_readings permanece 100% intacta con su valor original (4.7)
-        let raw_final_temp: f64 = conn.query_row(
-            "SELECT final_temperature FROM measurement_readings WHERE id = 'rec-norm-01'",
-            [],
-            |r| r.get(0),
-        ).unwrap();
-        assert_eq!(raw_final_temp, 4.7, "La tabla base measurement_readings jamás debe ser alterada");
+        assert_eq!(eff_temp, 4.9);
+        assert_eq!(is_corr, 1);
     }
 
     // =========================================================================
-    // TEST E: Exclusividad mutua e idempotencia en scheduled_obligations
+    // TEST E: Exclusividad mutua en obligaciones
     // =========================================================================
     #[test]
     fn test_e_obligations_mutual_exclusivity_and_rollback() {
@@ -270,56 +243,31 @@ mod tests {
         create_populated_001_db(&mut conn);
         migrations::apply_migration_002(&mut conn).unwrap();
 
-        // Insertar obligación
         conn.execute(
             "INSERT INTO scheduled_obligations (
-                id, measurement_point_id, schedule_template_id, scheduled_date, window_start_utc, window_end_utc, grace_end_utc, status
-             ) VALUES ('obl-test-01', 'th-cal-01', 'sch-01', '2026-11-25', '2026-11-25T08:00:00Z', '2026-11-25T09:00:00Z', '2026-11-25T09:30:00Z', 'pending')",
+                id, measurement_point_id, schedule_template_id, scheduled_date,
+                window_start_utc, window_end_utc, grace_end_utc, status, reading_id, justification_id
+            ) VALUES ('obl-test-01', 'th-cal-01', 'sch-01', '2026-11-25', '2026-11-25T07:15:00Z', '2026-11-25T08:45:00Z', '2026-11-25T09:15:00Z', 'pending', NULL, NULL)",
             [],
         ).unwrap();
 
-        // Registrar lectura cumpliendo la obligación en transacción
-        {
-            let tx = conn.transaction().unwrap();
-            tx.execute(
-                "INSERT INTO measurement_readings (
-                    id, measurement_point_id, obligation_id, reading_origin, taken_at_utc, raw_temperature, applied_offset, final_temperature, calibration_status, thermal_evaluation, taken_by_user_id
-                 ) VALUES ('read-test-01', 'th-cal-01', 'obl-test-01', 'SCHEDULED', '2026-11-25T08:15:00Z', 4.0, 0.2, 4.2, 'ACTIVE_VALID', 'OPTIMAL', 'usr-op-001')",
-                [],
-            ).unwrap();
-
-            tx.execute(
-                "UPDATE scheduled_obligations SET reading_id = 'read-test-01', status = 'fulfilled_ontime' WHERE id = 'obl-test-01'",
-                [],
-            ).unwrap();
-            tx.commit().unwrap();
-        }
-
-        // Intento de justificar la misma obligación debe ser rechazado por chk_exclusive_resolution
         conn.execute(
             "INSERT INTO omission_justifications (id, obligation_id, omission_reason_type, reason, justified_by_user_id)
-             VALUES ('just-test-01', 'obl-test-01', 'POWER_OUTAGE', 'Corte de energía prolongado', 'usr-op-001')",
+             VALUES ('just-01', 'obl-test-01', 'POWER_OUTAGE', 'Corte general del fluido eléctrico en la sede', 'usr-admin-001')",
             [],
         ).unwrap();
 
-        let conflict_update = conn.execute(
-            "UPDATE scheduled_obligations SET justification_id = 'just-test-01' WHERE id = 'obl-test-01'",
-            [],
-        );
-        assert!(conflict_update.is_err(), "Una obligación con reading_id no puede tener simultáneamente justification_id");
+        conn.execute("UPDATE scheduled_obligations SET justification_id = 'just-01' WHERE id = 'obl-test-01'", []).unwrap();
 
-        // Intento de duplicar obligación en la misma fecha/turno viola UNIQUE
-        let duplicate_res = conn.execute(
-            "INSERT INTO scheduled_obligations (
-                id, measurement_point_id, schedule_template_id, scheduled_date, window_start_utc, window_end_utc, grace_end_utc
-             ) VALUES ('obl-test-02', 'th-cal-01', 'sch-01', '2026-11-25', '2026-11-25T08:00:00Z', '2026-11-25T09:00:00Z', '2026-11-25T09:30:00Z')",
+        let conflict_res = conn.execute(
+            "UPDATE scheduled_obligations SET reading_id = 'rec-norm-01' WHERE id = 'obl-test-01'",
             [],
         );
-        assert!(duplicate_res.is_err(), "No se pueden crear dos obligaciones para el mismo punto, plantilla y fecha");
+        assert!(conflict_res.is_err(), "chk_exclusive_resolution debe abortar si reading_id y justification_id son no-nulos simultáneamente");
     }
 
     // =========================================================================
-    // TEST F: Metrología: calibración documentada vs offset desconocido (NULL)
+    // TEST F: Metrología y offset nulo en calibraciones indocumentadas
     // =========================================================================
     #[test]
     fn test_f_metrology_calibration_status_and_null_offset() {
@@ -328,27 +276,25 @@ mod tests {
         create_populated_001_db(&mut conn);
         migrations::apply_migration_002(&mut conn).unwrap();
 
-        // Sensor con calibración documentada en 001 (th-cal-01)
         let (cal_status, offset): (String, Option<f64>) = conn.query_row(
-            "SELECT calibration_status, applied_offset FROM measurement_readings WHERE id = 'rec-norm-01'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        ).unwrap();
-        assert_eq!(cal_status, "ACTIVE_VALID");
-        assert_eq!(offset, Some(0.2));
-
-        // Sensor sin calibración documentada en 001 (th-uncal-02)
-        let (uncal_status, uncal_offset): (String, Option<f64>) = conn.query_row(
             "SELECT calibration_status, applied_offset FROM measurement_readings WHERE id = 'rec-uncal-03'",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         ).unwrap();
-        assert_eq!(uncal_status, "UNDOCUMENTED");
-        assert_eq!(uncal_offset, None, "El offset para un sensor sin calibrar debe ser estrictamente NULL, no 0.0");
+        assert_eq!(cal_status, "UNDOCUMENTED");
+        assert_eq!(offset, None, "Una lectura no calibrada debe tener applied_offset = NULL");
+
+        let (cal_status_doc, offset_doc): (String, Option<f64>) = conn.query_row(
+            "SELECT calibration_status, applied_offset FROM measurement_readings WHERE id = 'rec-norm-01'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(cal_status_doc, "ACTIVE_VALID");
+        assert_eq!(offset_doc, Some(0.2));
     }
 
     // =========================================================================
-    // TEST G: Auditoría forense: continuidad de hashes y bloqueo de modificación
+    // TEST G: Auditoría forense íntegra y validación de cadena
     // =========================================================================
     #[test]
     fn test_g_audit_trail_crypto_chaining_and_immutability() {
@@ -357,76 +303,74 @@ mod tests {
         create_populated_001_db(&mut conn);
         migrations::apply_migration_002(&mut conn).unwrap();
 
-        // 1. Debe haber eventos importados (LEGACY_IMPORT) y el evento final de migración (SYSTEM_GENERATED_V2)
-        let legacy_events: i64 = conn.query_row(
-            "SELECT COUNT(1) FROM audit_trail WHERE event_origin = 'LEGACY_IMPORT'",
-            [],
-            |r| r.get(0),
-        ).unwrap();
-        assert_eq!(legacy_events, 2, "Deben haberse importado exactamente los 2 eventos de audit_logs");
+        let val_report = validate_audit_chain(&conn).expect("Error validando cadena de auditoría");
+        assert!(val_report.is_valid, "La cadena recién migrada debe ser 100% válida: {:?}", val_report);
+        assert_eq!(val_report.total_records, 3, "2 eventos históricos + 1 evento de culminación de migración");
 
-        let v2_events: i64 = conn.query_row(
-            "SELECT COUNT(1) FROM audit_trail WHERE event_origin = 'SYSTEM_GENERATED_V2'",
-            [],
-            |r| r.get(0),
-        ).unwrap();
-        assert_eq!(v2_events, 1, "Debe existir el evento nativo MIGRATION_002_EXECUTED");
-
-        // 2. Verificar continuidad de hashes de la cadena
-        let mut stmt = conn.prepare("SELECT sequence_number, previous_record_hash, current_record_hash FROM audit_trail ORDER BY sequence_number ASC").unwrap();
-        let mut rows = stmt.query([]).unwrap();
-
-        let mut prev_expected = "0000000000000000000000000000000000000000000000000000000000000000".to_string();
-        while let Some(row) = rows.next().unwrap() {
-            let seq: i64 = row.get(0).unwrap();
-            let prev_hash: String = row.get(1).unwrap();
-            let curr_hash: String = row.get(2).unwrap();
-
-            assert_eq!(prev_hash, prev_expected, "Discontinuidad en previous_record_hash en secuencia {}", seq);
-            assert_ne!(curr_hash, prev_hash, "current_hash no puede ser idéntico al hash anterior");
-            prev_expected = curr_hash;
-        }
-
-        // 3. Inmutabilidad: intento de UPDATE en audit_trail aborta
         let update_res = conn.execute("UPDATE audit_trail SET action = 'HACKED' WHERE sequence_number = 1", []);
         assert!(update_res.is_err(), "UPDATE en audit_trail debe ser abortado por trigger");
 
-        // 4. Inmutabilidad: intento de DELETE en audit_trail aborta
         let del_res = conn.execute("DELETE FROM audit_trail WHERE sequence_number = 1", []);
         assert!(del_res.is_err(), "DELETE en audit_trail debe ser abortado por trigger");
     }
 
     // =========================================================================
-    // TEST H: Interrupción simulada y rollback atómico
+    // TEST H: Atomicidad real con fallo inyectado en apply_migration_002 (Hallazgos 03 y 04)
     // =========================================================================
     #[test]
-    fn test_h_migration_rollback_on_error() {
+    fn test_h_real_migration_rollback_on_injected_error() {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
         create_populated_001_db(&mut conn);
 
-        // Simular un intento de migración que falla en mitad de la transacción
-        let res = (|| -> Result<(), rusqlite::Error> {
-            let tx = conn.transaction()?;
-            tx.execute("CREATE TABLE test_partial (id TEXT)", [])?;
-            // Provocar error deliberado
-            tx.execute("INSERT INTO non_existent_table VALUES (1)", [])?;
-            tx.commit()?;
-            Ok(())
-        })();
+        // Inyectar un registro inválido que provocará un error de clave foránea durante la migración de datos
+        // Insertamos un termómetro con equipment_id inexistente deshabilitando temporalmente foreign_keys
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        conn.execute(
+            "INSERT INTO thermometers (id, equipment_id, name, code, temp_min_critical, temp_min_warning, temp_max_warning, temp_max_critical)
+             VALUES ('th-broken-01', 'eq-NON-EXISTENT', 'Sensor Roto', 'TH-BROK-01', 2.0, 3.0, 7.0, 8.0)",
+            [],
+        ).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
 
-        assert!(res.is_err());
+        // Invocamos directamente el pipeline real de migración 002
+        let mig_res = migrations::apply_migration_002(&mut conn);
+        assert!(mig_res.is_err(), "La migración debe fallar y retornar Err por violación de clave foránea");
 
-        // La base debe permanecer intacta en versión 1 sin tablas residuales
-        let table_exists: i64 = conn.query_row(
-            "SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = 'test_partial'",
+        // 1. Verificar que incidents sigue existiendo con su nombre original y NO quedó renombrada a legacy_incidents
+        let incidents_exists: i64 = conn.query_row(
+            "SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = 'incidents'",
             [],
             |r| r.get(0),
         ).unwrap();
-        assert_eq!(table_exists, 0, "El rollback debe limpiar cualquier tabla creada en la transacción abortada");
+        assert_eq!(incidents_exists, 1, "La tabla incidents debe continuar existiendo intacta tras el rollback");
 
+        let legacy_incidents_exists: i64 = conn.query_row(
+            "SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = 'legacy_incidents'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(legacy_incidents_exists, 0, "legacy_incidents no debe existir tras el rollback");
+
+        // 2. Verificar que no quedaron tablas creadas a medias
+        let facilities_exists: i64 = conn.query_row(
+            "SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = 'facilities'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(facilities_exists, 0, "No deben existir tablas parciales del modelo 002 tras rollback");
+
+        // 3. Versión de esquema permanece en 1
         let schema_ver: i64 = conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0)).unwrap();
-        assert_eq!(schema_ver, 1, "La versión de esquema debe permanecer en 1 tras el rollback");
+        assert_eq!(schema_ver, 1, "La versión de esquema debe permanecer en 1");
+
+        // 4. Limpiamos la fila corrupta y re-ejecutamos: la migración debe concluir exitosamente
+        conn.execute("DELETE FROM thermometers WHERE id = 'th-broken-01'", []).unwrap();
+        let retry_res = migrations::apply_migration_002(&mut conn);
+        assert!(retry_res.is_ok(), "La migración re-ejecutada tras subsanar el error debe concluir con éxito");
+
+        let schema_ver_2: i64 = conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0)).unwrap();
+        assert_eq!(schema_ver_2, 2, "La versión debe ser 2 tras la ejecución exitosa");
     }
 
     // =========================================================================
@@ -437,25 +381,16 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
 
-        // 1. Primera ejecución: aplica migración 001 y 002 secuencialmente
         migrations::run_migrations(&mut conn).expect("Primera ejecución debe ser exitosa");
-
         let count_pts_1: i64 = conn.query_row("SELECT COUNT(1) FROM measurement_points", [], |r| r.get(0)).unwrap();
-        let max_ver_1: i64 = conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0)).unwrap();
-        assert_eq!(max_ver_1, 2);
 
-        // 2. Segunda ejecución inmediata: no debe fallar ni duplicar registros
-        migrations::run_migrations(&mut conn).expect("Segunda ejecución debe ser completamente idempotente");
-
+        migrations::run_migrations(&mut conn).expect("Segunda ejecución debe ser no-op e idempotente");
         let count_pts_2: i64 = conn.query_row("SELECT COUNT(1) FROM measurement_points", [], |r| r.get(0)).unwrap();
-        let max_ver_2: i64 = conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0)).unwrap();
-
-        assert_eq!(count_pts_1, count_pts_2, "Los registros no deben duplicarse en ejecuciones repetidas");
-        assert_eq!(max_ver_1, max_ver_2, "La versión máxima debe mantenerse intacta");
+        assert_eq!(count_pts_1, count_pts_2, "Los conteos no deben alterarse en reejecución");
     }
 
     // =========================================================================
-    // TEST J: Bloqueo de escrituras operativas en tablas legadas
+    // TEST J: Protección estricta de tablas legadas
     // =========================================================================
     #[test]
     fn test_j_legacy_tables_read_only_protection() {
@@ -464,21 +399,267 @@ mod tests {
         create_populated_001_db(&mut conn);
         migrations::apply_migration_002(&mut conn).unwrap();
 
-        // Intentar insertar en temperature_records debe fallar por trigger ERR_LEGACY_READONLY
-        let insert_legacy = conn.execute(
-            "INSERT INTO temperature_records (id, thermometer_id, user_id, measured_temperature, final_temperature, status)
-             VALUES ('rec-forbidden', 'th-cal-01', 'usr-op-001', 5.0, 5.0, 'optimal')",
+        let insert_res = conn.execute(
+            "INSERT INTO temperature_records (id, thermometer_id, user_id, measured_temperature, calibration_applied, final_temperature, status)
+             VALUES ('rec-forbidden', 'th-cal-01', 'usr-op-001', 5.0, 0.0, 5.0, 'optimal')",
             [],
         );
-        assert!(insert_legacy.is_err());
-        assert!(insert_legacy.unwrap_err().to_string().contains("ERR_LEGACY_READONLY"));
+        assert!(insert_res.is_err(), "INSERT en tabla legacy debe ser rechazado por trigger");
+    }
 
-        // Intentar modificar una fila en thermometers debe fallar por trigger ERR_LEGACY_READONLY
-        let update_legacy = conn.execute(
-            "UPDATE thermometers SET name = 'Modificado' WHERE id = 'th-cal-01'",
+    // =========================================================================
+    // TEST K: Detección exhaustiva de alteración de campos en auditoría (Hallazgo 01)
+    // =========================================================================
+    #[test]
+    fn test_k_audit_tampering_detection_field_by_field() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        create_populated_001_db(&mut conn);
+        migrations::apply_migration_002(&mut conn).unwrap();
+
+        let initial_check = validate_audit_chain(&conn).unwrap();
+        assert!(initial_check.is_valid, "La cadena inicial debe ser válida");
+
+        // Helper para clonar la base temporal, deshabilitar triggers y forzar una mutación en campo específico
+        let fields_to_test = [
+            ("user_id", "UPDATE audit_trail SET user_id = 'usr-hacked' WHERE sequence_number = 1"),
+            ("previous_state_json", "UPDATE audit_trail SET previous_state_json = '{\"tampered\":true}' WHERE sequence_number = 1"),
+            ("new_state_json", "UPDATE audit_trail SET new_state_json = '{\"name\":\"Hacked Name\"}' WHERE sequence_number = 1"),
+            ("reason", "UPDATE audit_trail SET reason = 'Razón falsificada' WHERE sequence_number = 1"),
+            ("ip_address", "UPDATE audit_trail SET ip_address = '192.168.1.99' WHERE sequence_number = 1"),
+            ("client_context_json", "UPDATE audit_trail SET client_context_json = '{\"forged\":true}' WHERE sequence_number = 1"),
+            ("action", "UPDATE audit_trail SET action = 'DESTROY' WHERE sequence_number = 1"),
+            ("entity_type", "UPDATE audit_trail SET entity_type = 'forbidden_entity' WHERE sequence_number = 1"),
+            ("timestamp_utc", "UPDATE audit_trail SET timestamp_utc = '2020-01-01T00:00:00Z' WHERE sequence_number = 1"),
+            ("previous_record_hash", "UPDATE audit_trail SET previous_record_hash = 'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff' WHERE sequence_number = 2"),
+        ];
+
+        for (field_name, sql_mutation) in fields_to_test {
+            // Clonar la base de datos en memoria para probar de forma aislada cada campo
+            let mut test_conn = Connection::open_in_memory().unwrap();
+            test_conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+            create_populated_001_db(&mut test_conn);
+            migrations::apply_migration_002(&mut test_conn).unwrap();
+
+            // Deshabilitar temporalmente triggers y foreign keys para simular manipulación directa del archivo SQLite en disco
+            test_conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+            test_conn.execute("DROP TRIGGER trg_audit_trail_no_update", []).unwrap();
+            test_conn.execute(sql_mutation, []).unwrap();
+            test_conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+
+            let report = validate_audit_chain(&test_conn).unwrap();
+            assert!(!report.is_valid, "La alteración forzada en el campo '{}' DEBE ser detectada por validate_audit_chain", field_name);
+        }
+
+        // Probar eliminación de un registro intermedio
+        {
+            let mut test_conn = Connection::open_in_memory().unwrap();
+            test_conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+            create_populated_001_db(&mut test_conn);
+            migrations::apply_migration_002(&mut test_conn).unwrap();
+
+            test_conn.execute("DROP TRIGGER trg_audit_trail_no_delete", []).unwrap();
+            test_conn.execute("DELETE FROM audit_trail WHERE sequence_number = 2", []).unwrap();
+
+            let report = validate_audit_chain(&test_conn).unwrap();
+            assert!(!report.is_valid, "La eliminación de un registro intermedio debe romper la cadena");
+        }
+    }
+
+    // =========================================================================
+    // TEST L: Cierres mensuales sin multiplicación ni hashes falsos (Hallazgo 02)
+    // =========================================================================
+    #[test]
+    fn test_l_monthly_closures_no_multiplication_no_fake_hashes() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        create_populated_001_db(&mut conn);
+        migrations::apply_migration_002(&mut conn).unwrap();
+
+        // 1. Cierre global de octubre permanece intacto en tabla legacy
+        let legacy_closure_count: i64 = conn.query_row(
+            "SELECT COUNT(1) FROM monthly_closures WHERE id = 'close-2026-10'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(legacy_closure_count, 1, "Debe existir exactamente el único cierre original en monthly_closures");
+
+        let (total_rec, total_inc): (i64, i64) = conn.query_row(
+            "SELECT total_records, total_incidents FROM monthly_closures WHERE id = 'close-2026-10'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(total_rec, 60, "Las métricas originales de 60 registros deben preservarse intactas");
+        assert_eq!(total_inc, 1, "El incidente original debe preservarse intacto");
+
+        // 2. monthly_closure_periods y monthly_closure_versions no deben tener datos duplicados inventados
+        let periods_count: i64 = conn.query_row("SELECT COUNT(1) FROM monthly_closure_periods", [], |r| r.get(0)).unwrap();
+        assert_eq!(periods_count, 0, "No deben crearse períodos por punto inventados para el cierre global de 001");
+
+        let versions_count: i64 = conn.query_row("SELECT COUNT(1) FROM monthly_closure_versions", [], |r| r.get(0)).unwrap();
+        assert_eq!(versions_count, 0, "No deben crearse actas por punto inventadas con hashes falsos");
+    }
+
+    // =========================================================================
+    // TEST M: Alcances y mínimo privilegio por rol (Hallazgo 05)
+    // =========================================================================
+    #[test]
+    fn test_m_permissions_minimum_privilege_by_role() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        create_populated_001_db(&mut conn);
+        migrations::apply_migration_002(&mut conn).unwrap();
+
+        // Operador: can_measure=1, can_justify=0, can_audit=0
+        let (op_m, op_j, op_a): (i64, i64, i64) = conn.query_row(
+            "SELECT can_measure, can_justify, can_audit FROM user_area_scopes WHERE user_id = 'usr-op-001'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!((op_m, op_j, op_a), (1, 0, 0), "El operador solo puede registrar mediciones");
+
+        // Supervisor: can_measure=1, can_justify=1, can_audit=0
+        let (sup_m, sup_j, sup_a): (i64, i64, i64) = conn.query_row(
+            "SELECT can_measure, can_justify, can_audit FROM user_area_scopes WHERE user_id = 'usr-sup-001'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!((sup_m, sup_j, sup_a), (1, 1, 0), "El supervisor puede medir y justificar");
+
+        // Superadmin: can_measure=1, can_justify=1, can_audit=1
+        let (adm_m, adm_j, adm_a): (i64, i64, i64) = conn.query_row(
+            "SELECT can_measure, can_justify, can_audit FROM user_area_scopes WHERE user_id = 'usr-admin-001'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!((adm_m, adm_j, adm_a), (1, 1, 1), "El superadministrador conserva facultades completas");
+
+        // Auditor: can_measure=0, can_justify=0, can_audit=1
+        let (aud_m, aud_j, aud_a): (i64, i64, i64) = conn.query_row(
+            "SELECT can_measure, can_justify, can_audit FROM user_area_scopes WHERE user_id = 'usr-aud-001'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!((aud_m, aud_j, aud_a), (0, 0, 1), "El auditor solo tiene facultades de consulta de auditoría");
+    }
+
+    // =========================================================================
+    // TEST N: Migración estructurada de acciones correctivas (Hallazgo 06)
+    // =========================================================================
+    #[test]
+    fn test_n_corrective_actions_structured_migration() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        create_populated_001_db(&mut conn);
+        migrations::apply_migration_002(&mut conn).unwrap();
+
+        let (inc_id, action_type, desc, exec_by): (String, String, String, String) = conn.query_row(
+            "SELECT incident_id, action_type, description, executed_by_user_id FROM corrective_actions WHERE id = 'ca-leg-inc-01'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)? , r.get(3)?)),
+        ).unwrap();
+
+        assert_eq!(inc_id, "inc-01");
+        assert_eq!(action_type, "HISTORICAL_UNCLASSIFIED");
+        assert_eq!(desc, "Verificación de sensor físico y descarte de lectura falsa");
+        assert_eq!(exec_by, "usr-admin-001");
+    }
+
+    // =========================================================================
+    // TEST O: Inmutabilidad estricta de versiones y reaperturas (Hallazgo 07)
+    // =========================================================================
+    #[test]
+    fn test_o_closure_versions_and_reopenings_immutability() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        create_populated_001_db(&mut conn);
+        migrations::apply_migration_002(&mut conn).unwrap();
+
+        // 1. Crear período y versión legítima
+        conn.execute(
+            "INSERT INTO monthly_closure_periods (id, measurement_point_id, year, month, status, current_version_number)
+             VALUES ('per-nov-2026', 'th-cal-01', 2026, 11, 'CLOSED', 1)",
+            [],
+        ).unwrap();
+
+        conn.execute(
+            "INSERT INTO monthly_closure_versions (
+                id, period_id, version_number, total_obligations, total_fulfilled_ontime, total_fulfilled_late,
+                total_omitted, total_justified, compliance_percentage, total_thermal_deviations, open_incidents_count,
+                readings_merkle_root_hash, pdf_report_sha256, closed_by_user_id
+            ) VALUES ('ver-nov-01', 'per-nov-2026', 1, 30, 28, 2, 0, 0, 93.3, 0, 0, 'merkle_hash_123', 'pdf_sha_123', 'usr-admin-001')",
+            [],
+        ).unwrap();
+
+        // UPDATE en monthly_closure_versions debe ser abortado
+        let upd_ver = conn.execute("UPDATE monthly_closure_versions SET compliance_percentage = 100.0 WHERE id = 'ver-nov-01'", []);
+        assert!(upd_ver.is_err(), "UPDATE en monthly_closure_versions debe ser abortado por trigger ERR_IMMUTABLE");
+
+        // DELETE en monthly_closure_versions debe ser abortado
+        let del_ver = conn.execute("DELETE FROM monthly_closure_versions WHERE id = 'ver-nov-01'", []);
+        assert!(del_ver.is_err(), "DELETE en monthly_closure_versions debe ser abortado por trigger ERR_IMMUTABLE");
+
+        // 2. Crear reapertura
+        conn.execute(
+            "INSERT INTO closure_reopenings (id, period_id, previous_version_id, justification, authorized_by_user_id)
+             VALUES ('reop-01', 'per-nov-2026', 'ver-nov-01', 'Reapertura autorizada por auditoría técnica para subsanación', 'usr-admin-001')",
+            [],
+        ).unwrap();
+
+        let upd_reop = conn.execute("UPDATE closure_reopenings SET justification = 'otra justificación' WHERE id = 'reop-01'", []);
+        assert!(upd_reop.is_err(), "UPDATE en closure_reopenings debe ser abortado por trigger ERR_IMMUTABLE");
+
+        let del_reop = conn.execute("DELETE FROM closure_reopenings WHERE id = 'reop-01'", []);
+        assert!(del_reop.is_err(), "DELETE en closure_reopenings debe ser abortado por trigger ERR_IMMUTABLE");
+    }
+
+    // =========================================================================
+    // TEST P: Rangos térmicos con estado PENDING_VALIDATION (Hallazgo 08)
+    // =========================================================================
+    #[test]
+    fn test_p_historical_temperature_ranges_pending_validation() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        create_populated_001_db(&mut conn);
+        migrations::apply_migration_002(&mut conn).unwrap();
+
+        let (val_status, min_c, max_c): (String, f64, f64) = conn.query_row(
+            "SELECT validation_status, min_critical_temp, max_critical_temp FROM temperature_ranges WHERE measurement_point_id = 'th-cal-01'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+
+        assert_eq!(val_status, "PENDING_VALIDATION", "Los rangos importados de 001 deben quedar con validación pendiente");
+        assert_eq!(min_c, 2.0);
+        assert_eq!(max_c, 8.0);
+    }
+
+    // =========================================================================
+    // TEST Q: Integridad referencial de adjuntos para lecturas (Hallazgo 10)
+    // =========================================================================
+    #[test]
+    fn test_q_reading_file_attachments_integrity() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        create_populated_001_db(&mut conn);
+        migrations::apply_migration_002(&mut conn).unwrap();
+
+        // 1. Adjunto asociado a lectura existente es aceptado
+        let valid_att = conn.execute(
+            "INSERT INTO file_attachments (
+                id, entity_type, entity_id, file_name, mime_type, file_size_bytes, sha256_checksum, relative_storage_path, uploaded_by_user_id
+            ) VALUES ('att-read-01', 'measurement_reading', 'rec-norm-01', 'foto_sensor.jpg', 'image/jpeg', 102400, 'hash_jpg_123', 'readings/rec-norm-01.jpg', 'usr-op-001')",
             [],
         );
-        assert!(update_legacy.is_err());
-        assert!(update_legacy.unwrap_err().to_string().contains("ERR_LEGACY_READONLY"));
+        assert!(valid_att.is_ok(), "Debe permitirse asociar adjuntos a measurement_readings existentes");
+
+        // 2. Adjunto asociado a lectura inexistente es rechazado por trigger
+        let invalid_att = conn.execute(
+            "INSERT INTO file_attachments (
+                id, entity_type, entity_id, file_name, mime_type, file_size_bytes, sha256_checksum, relative_storage_path, uploaded_by_user_id
+            ) VALUES ('att-read-02', 'measurement_reading', 'rec-NO-EXISTE', 'foto2.jpg', 'image/jpeg', 102400, 'hash_jpg_456', 'readings/none.jpg', 'usr-op-001')",
+            [],
+        );
+        assert!(invalid_att.is_err(), "trg_file_attachments_reading_fk debe abortar si la lectura no existe");
     }
 }

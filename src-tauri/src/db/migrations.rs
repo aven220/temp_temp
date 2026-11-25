@@ -120,18 +120,17 @@ fn seed_initial_data_v1(tx: &rusqlite::Transaction) -> TemperaResult<()> {
 }
 
 pub fn apply_migration_002(conn: &mut Connection) -> TemperaResult<()> {
-    // A. Preparación segura de esquema previo antes de la transacción principal
-    // 1. Si existe la tabla `incidents` de 001 con thermometer_id, renombrar a `legacy_incidents`
-    if table_exists(conn, "incidents")? && column_exists(conn, "incidents", "thermometer_id")? {
-        if !table_exists(conn, "legacy_incidents")? {
-            conn.execute("ALTER TABLE incidents RENAME TO legacy_incidents", [])?;
+    // Iniciar transacción atómica e inmediata para TODA la migración estructural y de datos (Hallazgo 03)
+    let tx = conn.transaction()?;
+
+    // 1. Si existe la tabla `incidents` de 001 con thermometer_id, renombrar a `legacy_incidents` dentro de la transacción
+    if table_exists_tx(&tx, "incidents")? && column_exists_tx(&tx, "incidents", "thermometer_id")? {
+        if !table_exists_tx(&tx, "legacy_incidents")? {
+            tx.execute("ALTER TABLE incidents RENAME TO legacy_incidents", [])?;
         }
     }
 
-    // 2. Iniciar transacción atómica e inmediata para la migración estructural y de datos
-    let tx = conn.transaction()?;
-
-    // 3. Modificaciones controladas de columnas en tablas compartidas (areas, equipment, users)
+    // 2. Modificaciones controladas de columnas en tablas compartidas (areas, equipment, users)
     if table_exists_tx(&tx, "areas")? {
         if !column_exists_tx(&tx, "areas", "facility_id")? {
             tx.execute("ALTER TABLE areas ADD COLUMN facility_id TEXT NOT NULL DEFAULT 'SEDE-PRINCIPAL'", [])?;
@@ -205,12 +204,12 @@ pub fn apply_migration_002(conn: &mut Connection) -> TemperaResult<()> {
             [],
         )?;
 
-        // 5.4. Extraer rangos de temperatura iniciales versión 1 desde thermometers
+        // 5.4. Extraer rangos de temperatura iniciales versión 1 desde thermometers con validación pendiente (Hallazgo 08)
         tx.execute(
             "INSERT OR IGNORE INTO temperature_ranges (
                 id, measurement_point_id, version_number,
                 min_critical_temp, min_warning_temp, max_warning_temp, max_critical_temp,
-                valid_from_utc, valid_to_utc, change_reason, created_by_user_id, created_at_utc
+                valid_from_utc, valid_to_utc, change_reason, validation_status, created_by_user_id, created_at_utc
             )
             SELECT 
                 'tr-init-' || id,
@@ -222,7 +221,8 @@ pub fn apply_migration_002(conn: &mut Connection) -> TemperaResult<()> {
                 temp_max_critical,
                 COALESCE(created_at, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
                 NULL,
-                'Configuración inicial de rangos importada de termómetros 001',
+                'Configuración histórica importada de termómetros 001 (pendiente de validación formal de protocolo clínico)',
+                'PENDING_VALIDATION',
                 'usr-admin-001',
                 COALESCE(created_at, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
             FROM thermometers",
@@ -322,7 +322,7 @@ pub fn apply_migration_002(conn: &mut Connection) -> TemperaResult<()> {
         )?;
     }
 
-    // 5.8. Migrar incidencias desde legacy_incidents
+    // 5.8. Migrar incidencias desde legacy_incidents y desdoblar acciones correctivas (Hallazgo 06)
     if table_exists_tx(&tx, "legacy_incidents")? {
         tx.execute(
             "INSERT OR IGNORE INTO incidents (
@@ -356,57 +356,37 @@ pub fn apply_migration_002(conn: &mut Connection) -> TemperaResult<()> {
             FROM legacy_incidents",
             [],
         )?;
-    }
 
-    // 5.9. Migrar monthly_closures a monthly_closure_periods y monthly_closure_versions
-    if table_exists_tx(&tx, "monthly_closures")? {
+        // Desdoblamiento estructurado de acciones correctivas hacia corrective_actions (Tabla 15)
         tx.execute(
-            "INSERT OR IGNORE INTO monthly_closure_periods (
-                id, measurement_point_id, year, month, status, current_version_number, created_at_utc
+            "INSERT OR IGNORE INTO corrective_actions (
+                id, incident_id, action_type, description, executed_by_user_id, executed_at_utc,
+                verified_by_user_id, verified_at_utc, is_effective, created_at_utc
             )
             SELECT 
-                'per-' || mc.id || '-' || mp.id,
-                mp.id,
-                mc.year,
-                mc.month,
-                'CLOSED',
-                1,
-                mc.closed_at
-            FROM monthly_closures mc
-            CROSS JOIN measurement_points mp",
-            [],
-        )?;
-
-        tx.execute(
-            "INSERT OR IGNORE INTO monthly_closure_versions (
-                id, period_id, version_number,
-                total_obligations, total_fulfilled_ontime, total_fulfilled_late, total_omitted, total_justified,
-                compliance_percentage, total_thermal_deviations, open_incidents_count,
-                readings_merkle_root_hash, pdf_report_sha256, pdf_attachment_id,
-                closed_by_user_id, closed_at_utc
-            )
-            SELECT 
-                'ver-' || mc.id || '-' || mp.id,
-                'per-' || mc.id || '-' || mp.id,
-                1,
-                mc.total_records,
-                mc.total_records,
-                0,
-                0,
-                0,
-                100.0,
-                0,
-                mc.total_incidents,
-                'legacy_merkle_root_v1',
-                'legacy_pdf_sha256_v1',
+                'ca-leg-' || id,
+                id,
+                'HISTORICAL_UNCLASSIFIED',
+                CASE 
+                    WHEN length(trim(corrective_action)) >= 10 THEN trim(corrective_action)
+                    ELSE trim(corrective_action) || ' [Acción histórica 001]'
+                END,
+                COALESCE(resolved_by_user_id, reported_by_user_id),
+                COALESCE(resolved_at, detected_at),
                 NULL,
-                mc.closed_by_user_id,
-                mc.closed_at
-            FROM monthly_closures mc
-            CROSS JOIN measurement_points mp",
+                NULL,
+                CASE WHEN status IN ('resolved', 'closed') THEN 1 ELSE NULL END,
+                COALESCE(created_at, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+            FROM legacy_incidents
+            WHERE corrective_action IS NOT NULL AND trim(corrective_action) != ''",
             [],
         )?;
     }
+
+    // 5.9. Cierres mensuales históricos (Hallazgo 02):
+    // Preservados íntegramente en la tabla legacy `monthly_closures` sin CROSS JOIN artificial,
+    // sin atribuir falsamente métricas institucionales acumuladas a puntos individuales
+    // y sin inventar hashes de Merkle ni del PDF. La tabla legacy queda protegida en modo solo lectura.
 
     // 5.10. Migrar backup_history a backup_records
     if table_exists_tx(&tx, "backup_history")? {
@@ -434,7 +414,7 @@ pub fn apply_migration_002(conn: &mut Connection) -> TemperaResult<()> {
         )?;
     }
 
-    // 5.11. Asignar alcances operativos iniciales en user_area_scopes
+    // 5.11. Asignar alcances operativos iniciales en user_area_scopes con mínimo privilegio estricto (Hallazgo 05)
     tx.execute(
         "INSERT OR IGNORE INTO user_area_scopes (
             id, user_id, facility_id, area_id, can_measure, can_justify, can_audit
@@ -444,9 +424,9 @@ pub fn apply_migration_002(conn: &mut Connection) -> TemperaResult<()> {
             id,
             'SEDE-PRINCIPAL',
             NULL,
-            1,
-            1,
-            1
+            CASE WHEN role IN ('operator', 'supervisor', 'superadmin') THEN 1 ELSE 0 END,
+            CASE WHEN role IN ('supervisor', 'superadmin') THEN 1 ELSE 0 END,
+            CASE WHEN role IN ('superadmin', 'auditor') THEN 1 ELSE 0 END
         FROM users",
         [],
     )?;
@@ -493,6 +473,134 @@ pub fn apply_migration_002(conn: &mut Connection) -> TemperaResult<()> {
     Ok(())
 }
 
+pub const GENESIS_AUDIT_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CanonicalAuditRecord<'a> {
+    pub id: &'a str,
+    pub timestamp_utc: &'a str,
+    pub user_id: Option<&'a str>,
+    pub action: &'a str,
+    pub entity_type: &'a str,
+    pub entity_id: &'a str,
+    pub previous_state_json: Option<&'a str>,
+    pub new_state_json: Option<&'a str>,
+    pub reason: Option<&'a str>,
+    pub ip_address: Option<&'a str>,
+    pub client_context_json: Option<&'a str>,
+    pub event_origin: &'a str,
+    pub previous_record_hash: &'a str,
+}
+
+pub fn compute_canonical_audit_hash(record: &CanonicalAuditRecord) -> TemperaResult<String> {
+    let canonical_json = serde_json::to_string(record)?;
+    let mut hasher = Sha256::new();
+    hasher.update(canonical_json.as_bytes());
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditChainValidationReport {
+    pub total_records: usize,
+    pub is_valid: bool,
+    pub broken_index: Option<usize>,
+    pub broken_record_id: Option<String>,
+    pub error_details: Option<String>,
+}
+
+pub fn validate_audit_chain(conn: &Connection) -> TemperaResult<AuditChainValidationReport> {
+    let mut stmt = conn.prepare(
+        "SELECT sequence_number, id, timestamp_utc, user_id, action, entity_type, entity_id,
+                previous_state_json, new_state_json, reason, ip_address, client_context_json,
+                event_origin, previous_record_hash, current_record_hash
+         FROM audit_trail
+         ORDER BY sequence_number ASC"
+    )?;
+
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, String>(6)?,
+            row.get::<_, Option<String>>(7)?,
+            row.get::<_, Option<String>>(8)?,
+            row.get::<_, Option<String>>(9)?,
+            row.get::<_, Option<String>>(10)?,
+            row.get::<_, Option<String>>(11)?,
+            row.get::<_, String>(12)?,
+            row.get::<_, String>(13)?,
+            row.get::<_, String>(14)?,
+        ))
+    })?;
+
+    let mut expected_prev_hash = GENESIS_AUDIT_HASH.to_string();
+    let mut total = 0;
+
+    for (idx, row_res) in rows.enumerate() {
+        let (seq, id, ts, user_id, action, entity_type, entity_id,
+             prev_state, new_state, reason, ip, client_ctx,
+             origin, prev_hash, stored_curr_hash) = row_res?;
+        total += 1;
+
+        if prev_hash != expected_prev_hash {
+            return Ok(AuditChainValidationReport {
+                total_records: total,
+                is_valid: false,
+                broken_index: Some(idx),
+                broken_record_id: Some(id.clone()),
+                error_details: Some(format!(
+                    "Discontinuidad en previous_record_hash en registro seq {} (id: {}): almacenado '{}', esperado '{}'",
+                    seq, id, prev_hash, expected_prev_hash
+                )),
+            });
+        }
+
+        let record = CanonicalAuditRecord {
+            id: &id,
+            timestamp_utc: &ts,
+            user_id: user_id.as_deref(),
+            action: &action,
+            entity_type: &entity_type,
+            entity_id: &entity_id,
+            previous_state_json: prev_state.as_deref(),
+            new_state_json: new_state.as_deref(),
+            reason: reason.as_deref(),
+            ip_address: ip.as_deref(),
+            client_context_json: client_ctx.as_deref(),
+            event_origin: &origin,
+            previous_record_hash: &prev_hash,
+        };
+
+        let computed_hash = compute_canonical_audit_hash(&record)?;
+        if computed_hash != stored_curr_hash {
+            return Ok(AuditChainValidationReport {
+                total_records: total,
+                is_valid: false,
+                broken_index: Some(idx),
+                broken_record_id: Some(id.clone()),
+                error_details: Some(format!(
+                    "Discrepancia de hash en registro seq {} (id: {}): almacenado '{}', recalculado '{}'",
+                    seq, id, stored_curr_hash, computed_hash
+                )),
+            });
+        }
+
+        expected_prev_hash = stored_curr_hash;
+    }
+
+    Ok(AuditChainValidationReport {
+        total_records: total,
+        is_valid: true,
+        broken_index: None,
+        broken_record_id: None,
+        error_details: None,
+    })
+}
+
 fn migrate_audit_logs_with_chaining(tx: &rusqlite::Transaction) -> TemperaResult<()> {
     if !table_exists_tx(tx, "audit_logs")? {
         return Ok(());
@@ -534,22 +642,28 @@ fn migrate_audit_logs_with_chaining(tx: &rusqlite::Transaction) -> TemperaResult
         .filter_map(|r| r.ok())
         .collect();
 
-    let mut prev_hash = "0000000000000000000000000000000000000000000000000000000000000000".to_string();
+    let mut prev_hash = GENESIS_AUDIT_HASH.to_string();
 
     for log in logs {
-        let canonical_payload = format!(
-            "{{\"action\":\"{}\",\"entity_id\":\"{}\",\"entity_type\":\"{}\",\"id\":\"{}\",\"timestamp_utc\":\"{}\"}}",
-            log.action,
-            log.entity_id.as_deref().unwrap_or(""),
-            log.entity_type,
-            log.id,
-            log.created_at
-        );
+        let client_context = "{\"migrated_from\":\"audit_logs_v1\"}";
+        let entity_id = log.entity_id.unwrap_or_default();
+        let record = CanonicalAuditRecord {
+            id: &log.id,
+            timestamp_utc: &log.created_at,
+            user_id: log.user_id.as_deref(),
+            action: &log.action,
+            entity_type: &log.entity_type,
+            entity_id: &entity_id,
+            previous_state_json: log.old_values.as_deref(),
+            new_state_json: log.new_values.as_deref(),
+            reason: log.details.as_deref(),
+            ip_address: log.ip_or_machine.as_deref(),
+            client_context_json: Some(client_context),
+            event_origin: "LEGACY_IMPORT",
+            previous_record_hash: &prev_hash,
+        };
 
-        let mut hasher = Sha256::new();
-        hasher.update(prev_hash.as_bytes());
-        hasher.update(canonical_payload.as_bytes());
-        let current_hash = format!("{:x}", hasher.finalize());
+        let current_hash = compute_canonical_audit_hash(&record)?;
 
         tx.execute(
             "INSERT INTO audit_trail (
@@ -563,12 +677,12 @@ fn migrate_audit_logs_with_chaining(tx: &rusqlite::Transaction) -> TemperaResult
                 log.user_id,
                 log.action,
                 log.entity_type,
-                log.entity_id.unwrap_or_default(),
+                entity_id,
                 log.old_values,
                 log.new_values,
                 log.details,
                 log.ip_or_machine,
-                "{\"migrated_from\":\"audit_logs_v1\"}",
+                client_context,
                 prev_hash,
                 current_hash,
             ],
@@ -579,26 +693,49 @@ fn migrate_audit_logs_with_chaining(tx: &rusqlite::Transaction) -> TemperaResult
 
     // Registrar evento nativo de culminación de migración 002
     let migration_event_id = format!("aud-mig002-{}", uuid::Uuid::new_v4());
-    let migration_payload = format!(
-        "{{\"action\":\"MIGRATION_002_EXECUTED\",\"entity_id\":\"v2\",\"entity_type\":\"schema_migrations\",\"id\":\"{}\",\"timestamp_utc\":\"{}\"}}",
-        migration_event_id,
-        chrono::Utc::now().to_rfc3339()
-    );
-    let mut hasher = Sha256::new();
-    hasher.update(prev_hash.as_bytes());
-    hasher.update(migration_payload.as_bytes());
-    let migration_hash = format!("{:x}", hasher.finalize());
+    let now_utc = chrono::Utc::now().to_rfc3339();
+    let prev_state = "{\"schema_version\":1}";
+    let new_state = "{\"schema_version\":2}";
+    let reason = "Aplicación formal del modelo de datos definitivo de 24 tablas (Prompt 02B)";
+    let ip = "127.0.0.1";
+    let client_ctx = "{\"app_version\":\"2.0.0\",\"migrator\":\"tempera_engine\"}";
+
+    let migration_record = CanonicalAuditRecord {
+        id: &migration_event_id,
+        timestamp_utc: &now_utc,
+        user_id: Some("usr-admin-001"),
+        action: "MIGRATION_002_EXECUTED",
+        entity_type: "schema_migrations",
+        entity_id: "v2",
+        previous_state_json: Some(prev_state),
+        new_state_json: Some(new_state),
+        reason: Some(reason),
+        ip_address: Some(ip),
+        client_context_json: Some(client_ctx),
+        event_origin: "SYSTEM_GENERATED_V2",
+        previous_record_hash: &prev_hash,
+    };
+
+    let migration_hash = compute_canonical_audit_hash(&migration_record)?;
 
     tx.execute(
         "INSERT INTO audit_trail (
             id, timestamp_utc, user_id, action, entity_type, entity_id,
             previous_state_json, new_state_json, reason, ip_address, client_context_json,
             previous_record_hash, current_record_hash, event_origin
-        ) VALUES (?1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), 'usr-admin-001', 'MIGRATION_002_EXECUTED', 'schema_migrations', 'v2',
-            '{\"schema_version\":1}', '{\"schema_version\":2}', 'Aplicación formal del modelo de datos definitivo de 24 tablas',
-            '127.0.0.1', '{\"app_version\":\"2.0.0\",\"migrator\":\"tempera_engine\"}',
-            ?2, ?3, 'SYSTEM_GENERATED_V2')",
-        rusqlite::params![migration_event_id, prev_hash, migration_hash],
+        ) VALUES (?1, ?2, 'usr-admin-001', 'MIGRATION_002_EXECUTED', 'schema_migrations', 'v2',
+            ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'SYSTEM_GENERATED_V2')",
+        rusqlite::params![
+            migration_event_id,
+            now_utc,
+            prev_state,
+            new_state,
+            reason,
+            ip,
+            client_ctx,
+            prev_hash,
+            migration_hash
+        ],
     )?;
 
     Ok(())
@@ -740,6 +877,7 @@ fn lock_legacy_tables_against_writes(tx: &rusqlite::Transaction) -> TemperaResul
     Ok(())
 }
 
+#[allow(dead_code)]
 fn table_exists(conn: &Connection, table_name: &str) -> TemperaResult<bool> {
     let count: i64 = conn.query_row(
         "SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -758,6 +896,7 @@ fn table_exists_tx(tx: &rusqlite::Transaction, table_name: &str) -> TemperaResul
     Ok(count > 0)
 }
 
+#[allow(dead_code)]
 fn column_exists(conn: &Connection, table_name: &str, column_name: &str) -> TemperaResult<bool> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({})", table_name))?;
     let mut rows = stmt.query([])?;
