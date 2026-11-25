@@ -694,21 +694,34 @@ La tabla `audit_trail` incorpora la columna:
 `event_origin TEXT NOT NULL CHECK(event_origin IN ('SYSTEM_GENERATED_V2', 'LEGACY_IMPORT'))`.
 
 ### 10.2. Garantías y Límites del Encadenamiento Criptográfico SHA-256
+
 - **Lo que SÍ garantiza:**
-  - Garantiza que a partir de la ejecución de la migración 002, **ningún registro puede ser alterado, insertado o eliminado físicamente de la base de datos sin fracturar la cadena matemática de hashes**. Cualquier edición directa con herramientas como DB Browser for SQLite será detectada al instante en el siguiente arranque de TEMPERA.
-- **Lo que NO garantiza:**
-  - **No confiere autenticidad retroactiva a los eventos históricos.** No puede garantizar que los registros generados en 001 antes de la migración no hayan sufrido manipulaciones previas a la existencia de la cadena criptográfica.
+  - **Detección de modificaciones:** Permite detectar si cualquier campo protegido de un registro existente fue alterado directamente en la base de datos (por ejemplo, mediante SQLite CLI, DB Browser u otra herramienta externa).
+  - **Detección de rotura de secuencia:** Permite detectar si se alteró el `sequence_number` físico de un registro o su vínculo causal con el registro anterior (`previous_record_hash`).
+  - **Detección de inserciones no autorizadas:** Permite detectar la inserción de registros intermedios o reordenamientos, ya que alterarían la relación unívoca entre registros contiguos.
+  - **Detección de eliminaciones intermedias:** Permite detectar la eliminación de cualquier registro intermedio, dado que el registro subsiguiente apuntaría a un `previous_record_hash` inexistente o discordante.
+  - **Verificación matemática de consistencia:** Permite que un auditor independiente verifique mediante recálculo determinista de hashes la consistencia secuencial de toda la bitácora desde el hash génesis.
+
+- **Lo que NO garantiza por sí solo:**
+  - **No impide la recomputación completa por un actor con acceso total al archivo:** Un usuario o atacante con control total del sistema operativo y del archivo de base de datos (`.db`), que cuente con las herramientas adecuadas, podría teóricamente recalcular todos los hashes de la cadena desde el punto modificado en adelante y reconstruir una cadena internamente consistente, a menos que existan mecanismos de anclaje externo independientes.
+  - **No detecta la eliminación del último registro de la cadena:** Sin un punto de referencia externo (como un resumen periódico firmado, un timestamping RFC 3161 o un anclaje externo), la poda o eliminación del registro final no puede ser detectada únicamente a partir del archivo local si la cadena previa permanece intacta.
+  - **No confiere autenticidad retroactiva:** El encadenamiento no valida ni certifica la veracidad de los hechos ocurridos antes de la migración ni la integridad de registros importados desde esquemas anteriores (001); únicamente certifica que lo importado no ha sido alterado desde el momento en que se generó la cadena 002.
+  - **No sustituye los controles del sistema operativo:** La protección criptográfica dentro de la base de datos no reemplaza los controles de acceso del sistema operativo (permisos NTFS, listas de control de acceso, cifrado de disco BitLocker) ni los procedimientos de custodia física y operativa.
+  - **La autenticidad reforzada requiere anclaje externo:** Para alcanzar valor probatorio forense definitivo, el sistema debe complementar el encadenamiento local con anclaje externo independiente (exportaciones selladas en PDF con checksums SHA-256, códigos QR en actas impresas, marcas de tiempo RFC 3161 o copias de seguridad en medios de almacenamiento inmutables WORM o externos de solo lectura).
+
 - **Transparencia Forense:**
   - Los eventos importados se encadenan desde el hash génesis para dar continuidad a la secuencia, pero se etiquetan permanentemente como `event_origin = 'LEGACY_IMPORT'`. Los eventos nativos de TEMPERA 2.0 llevan `event_origin = 'SYSTEM_GENERATED_V2'`.
 
 ### 10.3. Límites de Seguridad en Entornos Windows Offline
 > [!WARNING]
 > **Modelo de Amenazas Real:**  
-> TEMPERA es una aplicación local. No se afirma que `%LOCALAPPDATA%` sea una barrera de seguridad independiente: cualquier usuario con permisos de administrador o acceso físico puede alterar archivos en esa ruta.  
-> La protección real descansa en:
-> 1. La fractura matemática inmediata de la cadena SHA-256 ante cualquier modificación quirúrgica.
-> 2. La capacidad de exportar actas y respaldos sellados a medios externos de solo lectura o impresos con código QR y checksum SHA-256.
-> 3. La recomendación de operar TEMPERA bajo cuentas de usuario estándar de Windows sin permisos administrativos.
+> TEMPERA es una aplicación de escritorio local que opera frecuentemente sin conectividad continua a internet. En consecuencia:
+> 1. `%LOCALAPPDATA%` (o cualquier otra ruta en el perfil del usuario) **no constituye una barrera de seguridad infranqueable**: cualquier usuario con permisos de administrador en la máquina local o con acceso físico al almacenamiento puede leer, copiar y modificar archivos en esa ubicación.
+> 2. La cadena criptográfica SHA-256 en `audit_trail` proporciona detección determinista de modificaciones locales no coordinadas o ediciones accidentales/maliciosas de registros intermedios, pero debe entenderse en el contexto de las limitaciones de persistencia local sin servidor centralizado.
+> 3. Las defensas operativas recomendadas para mitigar este vector incluyen:
+>    - Operar TEMPERA bajo cuentas de usuario estándar de Windows, restringiendo privilegios de administración.
+>    - Habilitar cifrado de unidad completa (BitLocker) para salvaguardar los datos en reposo frente a accesos físicos no autorizados.
+>    - Realizar exportaciones periódicas de actas de cierre y respaldos sellados con código QR y verificación externa de checksum a dispositivos de solo lectura o repositorios institucionales protegidos.
 
 ---
 

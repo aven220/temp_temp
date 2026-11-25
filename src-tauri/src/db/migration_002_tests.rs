@@ -69,16 +69,21 @@ mod tests {
             [],
         ).unwrap();
 
-        // 7. Incidencias con diversos casos de acción correctiva (texto normal, texto corto <10, vacío, espacios, NULL)
+        // 7. Incidencias con diversos casos de acción correctiva (texto normal, texto corto, espacios, saltos de línea, tabs, unicode, vacío, solo espacios, whitespace, NULL)
         conn.execute(
             "INSERT INTO incidents (
                 id, thermometer_id, temperature_record_id, severity, title, description, detected_at, reported_by_user_id, status, corrective_action, resolved_by_user_id, resolved_at
              ) VALUES 
-             ('inc-01', 'th-cal-01', 'rec-del-02', 'critical', 'Excursión Térmica Reportada', 'Temperatura crítica registrada inicialmente', '2026-11-20T08:15:00Z', 'usr-op-001', 'resolved', 'Verificación de sensor físico y descarte de lectura falsa', 'usr-admin-001', '2026-11-20T08:25:00Z'),
+             ('inc-01', 'th-cal-01', 'rec-del-02', 'critical', 'Excursión Térmica Reportada', 'Temperatura crítica registrada inicialmente', '2026-11-20T08:15:00Z', 'usr-op-001', 'resolved', 'Verificación de sensor', 'usr-admin-001', '2026-11-20T08:25:00Z'),
              ('inc-02-short', 'th-cal-01', 'rec-norm-01', 'warning', 'Desviación Menor', 'Ligera oscilación', '2026-11-20T09:00:00Z', 'usr-op-001', 'resolved', 'Ajuste', 'usr-sup-001', '2026-11-20T09:10:00Z'),
-             ('inc-03-empty', 'th-cal-01', 'rec-norm-01', 'warning', 'Alerta sin texto', 'Sin acción', '2026-11-20T09:15:00Z', 'usr-op-001', 'open', '', NULL, NULL),
-             ('inc-04-spaces', 'th-cal-01', 'rec-norm-01', 'warning', 'Alerta con espacios', 'Espacios', '2026-11-20T09:20:00Z', 'usr-op-001', 'open', '   ', NULL, NULL),
-             ('inc-05-null', 'th-cal-01', 'rec-norm-01', 'warning', 'Alerta NULL', 'Null action', '2026-11-20T09:25:00Z', 'usr-op-001', 'open', NULL, NULL, NULL)",
+             ('inc-03-spaces', 'th-cal-01', 'rec-norm-01', 'warning', 'Acción con espacios', 'Espacios extremos', '2026-11-20T09:12:00Z', 'usr-op-001', 'resolved', '  Ajuste del sensor  ', 'usr-admin-001', '2026-11-20T09:14:00Z'),
+             ('inc-04-newline', 'th-cal-01', 'rec-norm-01', 'warning', 'Acción multilínea', 'Salto de línea', '2026-11-20T09:16:00Z', 'usr-op-001', 'resolved', 'Ajuste\npendiente', 'usr-admin-001', '2026-11-20T09:18:00Z'),
+             ('inc-05-tab', 'th-cal-01', 'rec-norm-01', 'warning', 'Acción con tab', 'Tabulación', '2026-11-20T09:20:00Z', 'usr-op-001', 'resolved', 'Ajuste\tpendiente', 'usr-admin-001', '2026-11-20T09:22:00Z'),
+             ('inc-06-unicode', 'th-cal-01', 'rec-norm-01', 'warning', 'Acción con unicode', 'Símbolos unicode', '2026-11-20T09:24:00Z', 'usr-op-001', 'resolved', 'Calibración óptica: ±0.1 °C ✓', 'usr-admin-001', '2026-11-20T09:26:00Z'),
+             ('inc-07-empty', 'th-cal-01', 'rec-norm-01', 'warning', 'Alerta sin texto', 'Sin acción', '2026-11-20T09:28:00Z', 'usr-op-001', 'open', '', NULL, NULL),
+             ('inc-08-only-spaces', 'th-cal-01', 'rec-norm-01', 'warning', 'Alerta con solo espacios', 'Espacios', '2026-11-20T09:30:00Z', 'usr-op-001', 'open', '   ', NULL, NULL),
+             ('inc-09-whitespace', 'th-cal-01', 'rec-norm-01', 'warning', 'Alerta con tabs y newlines', 'Whitespace', '2026-11-20T09:32:00Z', 'usr-op-001', 'open', ' \t \n \r ', NULL, NULL),
+             ('inc-10-null', 'th-cal-01', 'rec-norm-01', 'warning', 'Alerta NULL', 'Null action', '2026-11-20T09:34:00Z', 'usr-op-001', 'open', NULL, NULL, NULL)",
             [],
         ).unwrap();
 
@@ -570,7 +575,7 @@ mod tests {
     }
 
     // =========================================================================
-    // TEST N: Preservación exacta de acciones correctivas históricas (Prompt 02C Sec 4)
+    // TEST N: Preservación exacta y literal de acciones correctivas históricas (Prompt 02D)
     // =========================================================================
     #[test]
     fn test_n_corrective_actions_structured_migration() {
@@ -579,7 +584,7 @@ mod tests {
         create_populated_001_db(&mut conn);
         migrations::apply_migration_002(&mut conn).unwrap();
 
-        // 1. Texto normal (>= 10 chars): exactamente preservado sin palabras añadidas
+        // 1. Caso 'Verificación de sensor' (texto normal >= 10 chars)
         let (inc1_id, inc1_type, inc1_desc, inc1_exec, inc1_verif): (String, String, String, String, Option<String>) = conn.query_row(
             "SELECT incident_id, action_type, description, executed_by_user_id, verified_by_user_id FROM corrective_actions WHERE incident_id = 'inc-01'",
             [],
@@ -587,30 +592,61 @@ mod tests {
         ).unwrap();
         assert_eq!(inc1_id, "inc-01");
         assert_eq!(inc1_type, "HISTORICAL_UNCLASSIFIED");
-        assert_eq!(inc1_desc, "Verificación de sensor físico y descarte de lectura falsa");
+        assert_eq!(inc1_desc, "Verificación de sensor");
         assert_eq!(inc1_exec, "usr-admin-001");
         assert_eq!(inc1_verif, None, "No deben inventarse verificadores");
 
-        // 2. Texto corto (< 10 chars): exactamente 'Ajuste', sin agregar sufijos artificiales
-        let (inc2_desc, inc2_type): (String, String) = conn.query_row(
-            "SELECT description, action_type FROM corrective_actions WHERE incident_id = 'inc-02-short'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        ).unwrap();
-        assert_eq!(inc2_desc, "Ajuste", "El texto histórico corto (<10 chars) debe preservarse exactamente sin sufijos inventados");
-        assert_eq!(inc2_type, "HISTORICAL_UNCLASSIFIED");
-
-        // 3. Casos vacío (''), espacios ('   ') y NULL: NO deben generar filas en corrective_actions
-        let empty_count: i64 = conn.query_row(
-            "SELECT COUNT(1) FROM corrective_actions WHERE incident_id IN ('inc-03-empty', 'inc-04-spaces', 'inc-05-null')",
+        // 2. Caso 'Ajuste' (texto corto < 10 chars, literal exacto sin sufijos)
+        let inc2_desc: String = conn.query_row(
+            "SELECT description FROM corrective_actions WHERE incident_id = 'inc-02-short'",
             [],
             |r| r.get(0),
         ).unwrap();
-        assert_eq!(empty_count, 0, "Incidentes con acción vacía, espacios o NULL no deben generar registros en corrective_actions");
+        assert_eq!(inc2_desc, "Ajuste", "El texto corto debe ser preservado exactamente como 'Ajuste'");
 
-        // Total de acciones correctivas migradas debe ser exactamente 2 (inc-01 e inc-02-short)
+        // 3. Caso '  Ajuste del sensor  ' (literal exacto con espacios iniciales y finales intactos)
+        let inc3_desc: String = conn.query_row(
+            "SELECT description FROM corrective_actions WHERE incident_id = 'inc-03-spaces'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(inc3_desc, "  Ajuste del sensor  ", "Deben preservarse literalmente los espacios iniciales y finales");
+
+        // 4. Caso 'Ajuste\npendiente' (literal exacto con salto de línea)
+        let inc4_desc: String = conn.query_row(
+            "SELECT description FROM corrective_actions WHERE incident_id = 'inc-04-newline'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(inc4_desc, "Ajuste\npendiente", "Debe preservarse literalmente el salto de línea");
+
+        // 5. Caso 'Ajuste\tpendiente' (literal exacto con tabulación)
+        let inc5_desc: String = conn.query_row(
+            "SELECT description FROM corrective_actions WHERE incident_id = 'inc-05-tab'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(inc5_desc, "Ajuste\tpendiente", "Debe preservarse literalmente la tabulación");
+
+        // 6. Caso 'Calibración óptica: ±0.1 °C ✓' (literal exacto con caracteres Unicode)
+        let inc6_desc: String = conn.query_row(
+            "SELECT description FROM corrective_actions WHERE incident_id = 'inc-06-unicode'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(inc6_desc, "Calibración óptica: ±0.1 °C ✓", "Deben preservarse literalmente los caracteres Unicode");
+
+        // 7. Casos vacío (''), solo espacios ('   '), whitespace (' \t \n \r ') y NULL: NO deben generar filas en corrective_actions
+        let empty_count: i64 = conn.query_row(
+            "SELECT COUNT(1) FROM corrective_actions WHERE incident_id IN ('inc-07-empty', 'inc-08-only-spaces', 'inc-09-whitespace', 'inc-10-null')",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(empty_count, 0, "Incidentes con acción vacía, solo espacios, solo whitespace o NULL no deben generar registros en corrective_actions");
+
+        // Total de acciones correctivas migradas debe ser exactamente 6 (las 6 con contenido no vacío)
         let total_ca: i64 = conn.query_row("SELECT COUNT(1) FROM corrective_actions", [], |r| r.get(0)).unwrap();
-        assert_eq!(total_ca, 2, "Deben haberse creado exactamente 2 acciones correctivas correspondientes a las documentadas");
+        assert_eq!(total_ca, 6, "Deben haberse creado exactamente 6 acciones correctivas correspondientes a las documentadas no vacías");
     }
 
     // =========================================================================

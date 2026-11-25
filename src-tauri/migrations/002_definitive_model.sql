@@ -261,7 +261,7 @@ CREATE TABLE IF NOT EXISTS corrective_actions (
     created_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
     CHECK(
         (action_type != 'HISTORICAL_UNCLASSIFIED' AND length(description) >= 10) OR
-        (action_type = 'HISTORICAL_UNCLASSIFIED' AND length(trim(description)) >= 1)
+        (action_type = 'HISTORICAL_UNCLASSIFIED' AND length(trim(description, ' ' || char(9) || char(10) || char(13))) >= 1)
     )
 );
 

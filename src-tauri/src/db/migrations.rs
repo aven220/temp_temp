@@ -358,7 +358,7 @@ pub fn apply_migration_002(conn: &mut Connection) -> TemperaResult<()> {
         )?;
 
         // Desdoblamiento estructurado de acciones correctivas hacia corrective_actions (Tabla 15)
-        // Preserva el texto histórico EXACTO sin añadir palabras o sufijos inventados (Prompt 02C)
+        // Preserva el contenido histórico LITERAL (espacios, saltos de línea, tabulaciones, unicode) sin trim en el valor (Prompt 02D)
         tx.execute(
             "INSERT OR IGNORE INTO corrective_actions (
                 id, incident_id, action_type, description, executed_by_user_id, executed_at_utc,
@@ -368,7 +368,7 @@ pub fn apply_migration_002(conn: &mut Connection) -> TemperaResult<()> {
                 'ca-leg-' || id,
                 id,
                 'HISTORICAL_UNCLASSIFIED',
-                trim(corrective_action),
+                corrective_action,
                 COALESCE(resolved_by_user_id, reported_by_user_id),
                 COALESCE(resolved_at, detected_at),
                 NULL,
@@ -376,7 +376,8 @@ pub fn apply_migration_002(conn: &mut Connection) -> TemperaResult<()> {
                 CASE WHEN status IN ('resolved', 'closed') THEN 1 ELSE NULL END,
                 COALESCE(created_at, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
             FROM legacy_incidents
-            WHERE corrective_action IS NOT NULL AND length(trim(corrective_action)) > 0",
+            WHERE corrective_action IS NOT NULL 
+              AND length(trim(corrective_action, ' ' || char(9) || char(10) || char(13))) > 0",
             [],
         )?;
     }
