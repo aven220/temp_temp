@@ -13,6 +13,7 @@
     "windows": [
       {
         "title": "TEMPERA — Control de Temperaturas",
+        "label": "main",
         "width": 1280,
         "height": 800,
         "minWidth": 1024,
@@ -20,7 +21,8 @@
         "resizable": true,
         "fullscreen": false,
         "center": true,
-        "decorations": true
+        "decorations": true,
+        "shadow": true
       }
     ],
     "security": {
@@ -29,7 +31,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["nsis"],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -37,10 +39,25 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
+    "copyright": "Copyright © 2026 TEMPERA. Todos los derechos reservados.",
+    "category": "MedicalBusinessSystem",
+    "shortDescription": "TEMPERA - Sistema de Control y Auditoría de Temperaturas",
+    "longDescription": "Aplicación de escritorio para la administración, supervisión continua, auditoría y trazabilidad térmica de equipos de refrigeración.",
     "windows": {
       "certificateThumbprint": null,
       "digestAlgorithm": "sha256",
-      "timestampUrl": ""
+      "timestampUrl": "",
+      "nsis": {
+        "installMode": "both",
+        "languages": ["Spanish"],
+        "displayLanguageSelector": false,
+        "installerIcon": "icons/icon.ico",
+        "headerImage": "icons/128x128.png",
+        "sidebarImage": "icons/128x128@2x.png"
+      },
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      }
     }
   }
 }

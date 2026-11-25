@@ -1,0 +1,58 @@
+name: Compilación del Instalador de Windows (TEMPERA)
+
+on:
+  push:
+    branches: [ main, develop ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    name: Compilar Instalador NSIS .exe (Windows x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Instalar Rust Toolchain (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache de Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            src-tauri/target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Instalar dependencias frontend
+        run: npm ci
+
+      - name: Verificación de tipos TypeScript
+        run: npm run typecheck
+
+      - name: Pruebas unitarias de frontend
+        run: npm run test
+
+      - name: Compilar Frontend e Instalador NSIS de Windows con Tauri 2
+        run: npm run tauri:build
+
+      - name: Subir Instalador Windows .exe como Artefacto
+        uses: actions/upload-artifact@v4
+        with:
+          name: TEMPERA_x64_Setup
+          path: |
+            src-tauri/target/release/bundle/nsis/*.exe
+          retention-days: 14
+          if-no-files-found: error

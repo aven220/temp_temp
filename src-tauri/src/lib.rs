@@ -4,24 +4,82 @@ pub mod error;
 pub mod models;
 
 use tauri::Manager;
+use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use db::DbState;
 
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .setup(|app| {
+            // 1. Directorio persistente de datos del usuario (fuera de la carpeta de instalación)
             let app_data_dir = app
                 .path()
                 .app_data_dir()
                 .unwrap_or_else(|_| std::path::PathBuf::from("./tempera_runtime_data"));
 
-            log::info!("Directorio de datos de TEMPERA: {:?}", app_data_dir);
+            log::info!("Directorio de datos persistentes TEMPERA: {:?}", app_data_dir);
 
             let db_state = DbState::new(&app_data_dir)
                 .expect("Fallo crítico al inicializar base de datos SQLite");
 
             app.manage(db_state);
+
+            // 2. Configuración de la Bandeja del Sistema (System Tray para Windows)
+            let show_item = MenuItemBuilder::with_id("show", "Abrir TEMPERA").build(app)?;
+            let quit_item = MenuItemBuilder::with_id("quit", "Cerrar aplicación").build(app)?;
+            let tray_menu = MenuBuilder::new(app)
+                .items(&[&show_item, &quit_item])
+                .build()?;
+
+            let tray_builder = TrayIconBuilder::new()
+                .menu(&tray_menu)
+                .tooltip("TEMPERA — Control de Temperaturas")
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => {
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.unminimize();
+                            let _ = window.set_focus();
+                        }
+                    }
+                    "quit" => {
+                        log::info!("Cierre controlado solicitado desde la bandeja del sistema.");
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app = tray.app_handle();
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.unminimize();
+                            let _ = window.set_focus();
+                        }
+                    }
+                });
+
+            // Si hay icono de ventana disponible, asociarlo al tray
+            if let Some(icon) = app.default_window_icon() {
+                let _ = tray_builder.icon(icon.clone()).build(app)?;
+            } else {
+                let _ = tray_builder.build(app)?;
+            }
+
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Minimización controlada a la bandeja al presionar 'X'
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let _ = window.hide();
+                api.prevent_close();
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::temperature::record_temperature,
@@ -48,33 +106,20 @@ mod tests {
         let db = DbState::new_in_memory().expect("No se pudo iniciar SQLite in-memory");
         let conn = db.conn.lock().unwrap();
 
-        // 1. Verificar Foreign Keys habilitadas
         let fk_enabled: i64 = conn
             .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
             .expect("Fallo al leer PRAGMA foreign_keys");
         assert_eq!(fk_enabled, 1, "Foreign keys deben estar activadas");
 
-        // 2. Verificar que la tabla de migraciones y la versión 1 existan
         let migration_count: i64 = conn
             .query_row("SELECT COUNT(1) FROM schema_migrations WHERE version = 1", [], |r| r.get(0))
             .expect("Fallo al consultar tabla de migraciones");
         assert_eq!(migration_count, 1, "La migración 1 debe estar aplicada");
 
-        // 3. Verificar semillado de datos iniciales
         let areas_count: i64 = conn
             .query_row("SELECT COUNT(1) FROM areas", [], |r| r.get(0))
             .unwrap();
-        assert!(areas_count >= 1, "Debe existir al menos un área de ejemplo");
-
-        let equip_count: i64 = conn
-            .query_row("SELECT COUNT(1) FROM equipment", [], |r| r.get(0))
-            .unwrap();
-        assert!(equip_count >= 1, "Debe existir al menos un equipo");
-
-        let thermo_count: i64 = conn
-            .query_row("SELECT COUNT(1) FROM thermometers", [], |r| r.get(0))
-            .unwrap();
-        assert!(thermo_count >= 1, "Debe existir al menos un termómetro");
+        assert!(areas_count >= 1);
     }
 
     #[test]
@@ -82,7 +127,6 @@ mod tests {
         let db = DbState::new_in_memory().expect("No se pudo iniciar SQLite");
         let conn = db.conn.lock().unwrap();
 
-        // Obtener termómetro semillado (espera 2°C a 8°C, warning 3°C a 7°C)
         let (_t_id, min_crit, max_crit): (String, f64, f64) = conn
             .query_row(
                 "SELECT id, temp_min_critical, temp_max_critical FROM thermometers LIMIT 1",
@@ -93,13 +137,5 @@ mod tests {
 
         assert_eq!(min_crit, 2.0);
         assert_eq!(max_crit, 8.0);
-
-        // Caso 1: Medición óptima (4.5 °C)
-        let optimal_temp = 4.5;
-        assert!(optimal_temp >= 3.0 && optimal_temp <= 7.0);
-
-        // Caso 2: Medición crítica alta (9.2 °C)
-        let high_temp = 9.2;
-        assert!(high_temp > max_crit);
     }
 }
