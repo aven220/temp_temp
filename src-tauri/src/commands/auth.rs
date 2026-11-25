@@ -4,7 +4,9 @@
 
 use tauri::State;
 use crate::db::DbState;
-use crate::auth::{self, RawPassword, VerifyCredentialsResponse};
+use crate::auth::{
+    self, LoginResponse, LogoutResponse, RawPassword, ValidateSessionResponse, VerifyCredentialsResponse,
+};
 
 /// Comando IPC para verificar credenciales de usuario.
 /// Aplica el principio de no discriminación y retorno sanitizado:
@@ -29,4 +31,95 @@ pub fn verify_credentials(
         auth::AuthenticationResult::Success(user) => Ok(VerifyCredentialsResponse::success(user)),
         auth::AuthenticationResult::Failure(_) => Ok(VerifyCredentialsResponse::generic_failure()),
     }
+}
+
+/// Comando IPC para autenticar un usuario y crear una sesión persistente.
+/// Retorna el token criptográfico al cliente para su uso en peticiones subsecuentes.
+#[tauri::command]
+pub fn login(
+    db: State<DbState>,
+    username: String,
+    password: String,
+) -> Result<LoginResponse, String> {
+    let raw_pw = RawPassword::new(password);
+
+    // 1. Verificación segura con Argon2id y dummy timing
+    let auth_result = db
+        .with_write_conn(|conn| auth::verify_user_credentials(conn, &username, &raw_pw))
+        .map_err(|e| {
+            log::error!("Fallo técnico durante proceso de login: {}", e);
+            "Error interno del sistema durante el inicio de sesión.".to_string()
+        })?;
+
+    let auth_user = match auth_result {
+        auth::AuthenticationResult::Success(user) => user,
+        auth::AuthenticationResult::Failure(_) => {
+            return Ok(LoginResponse::generic_failure());
+        }
+    };
+
+    // 2. Creación atómica de sesión y registro forense
+    let session = db
+        .with_write_conn(|conn| auth::create_session(conn, &auth_user, None, None))
+        .map_err(|e| {
+            log::error!("Fallo al registrar sesión para usuario {}: {}", auth_user.username, e);
+            "Error interno al inicializar sesión de usuario.".to_string()
+        })?;
+
+    Ok(LoginResponse::success(
+        session.token.as_str(),
+        auth_user.into(),
+        &session.expires_at_utc,
+        &session.idle_expires_at_utc,
+    ))
+}
+
+/// Comando IPC para validar y renovar la actividad de una sesión activa.
+#[tauri::command]
+pub fn validate_session(
+    db: State<DbState>,
+    session_token: String,
+) -> Result<ValidateSessionResponse, String> {
+    let result = db
+        .with_write_conn(|conn| auth::validate_session(conn, &session_token))
+        .map_err(|e| {
+            log::error!("Fallo de persistencia durante validación de sesión: {}", e);
+            "Error interno durante la verificación de sesión.".to_string()
+        })?;
+
+    match result {
+        auth::SessionValidationResult::Valid { user, expires_at_utc, idle_expires_at_utc, .. } => {
+            Ok(ValidateSessionResponse::valid(user.into(), expires_at_utc, idle_expires_at_utc))
+        }
+        auth::SessionValidationResult::ExpiredIdle { .. } => {
+            Ok(ValidateSessionResponse::invalid("Sesión expirada por inactividad."))
+        }
+        auth::SessionValidationResult::ExpiredAbsolute { .. } => {
+            Ok(ValidateSessionResponse::invalid("Sesión expirada por duración máxima."))
+        }
+        auth::SessionValidationResult::Revoked { .. } => {
+            Ok(ValidateSessionResponse::invalid("Sesión revocada o finalizada."))
+        }
+        auth::SessionValidationResult::UserInactiveOrQuarantined { .. } => {
+            Ok(ValidateSessionResponse::invalid("Acceso no autorizado o cuenta restringida."))
+        }
+        auth::SessionValidationResult::NotFound => {
+            Ok(ValidateSessionResponse::invalid("Sesión no válida o inexistente."))
+        }
+    }
+}
+
+/// Comando IPC para revocar explícitamente una sesión activa (logout).
+#[tauri::command]
+pub fn logout(
+    db: State<DbState>,
+    session_token: String,
+) -> Result<LogoutResponse, String> {
+    db.with_write_conn(|conn| auth::revoke_session(conn, &session_token, "MANUAL_LOGOUT"))
+        .map_err(|e| {
+            log::error!("Fallo técnico durante logout de sesión: {}", e);
+            "Error interno al cerrar sesión.".to_string()
+        })?;
+
+    Ok(LogoutResponse::success())
 }

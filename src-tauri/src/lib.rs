@@ -122,6 +122,9 @@ pub fn run() {
             commands::system::trigger_backup,
             commands::system::check_backup_integrity,
             commands::auth::verify_credentials,
+            commands::auth::login,
+            commands::auth::validate_session,
+            commands::auth::logout,
         ])
         .run(tauri::generate_context!())
         .expect("Error al ejecutar la aplicación TEMPERA");

@@ -62,6 +62,11 @@ impl DbState {
         // Ejecutar migraciones estructurales incrementales
         migrations::run_migrations(&mut conn)?;
 
+        // Invalidar de forma atómica las sesiones huérfanas de ejecuciones anteriores
+        if let Err(e) = crate::auth::session::invalidate_previous_sessions(&mut conn) {
+            log::warn!("No se pudieron invalidar sesiones anteriores en el arranque: {}", e);
+        }
+
         Ok(Self {
             conn: Mutex::new(conn),
             db_path,

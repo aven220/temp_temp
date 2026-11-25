@@ -97,3 +97,95 @@ impl VerifyCredentialsResponse {
         }
     }
 }
+
+/// Respuesta para comando IPC de inicio de sesión.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginResponse {
+    pub success: bool,
+    pub session_token: Option<String>,
+    pub user: Option<VerifiedUserSummary>,
+    pub expires_at_utc: Option<String>,
+    pub idle_expires_at_utc: Option<String>,
+    pub error_message: Option<String>,
+}
+
+impl LoginResponse {
+    pub fn success(
+        token: &str,
+        user: VerifiedUserSummary,
+        expires_at_utc: &str,
+        idle_expires_at_utc: &str,
+    ) -> Self {
+        Self {
+            success: true,
+            session_token: Some(token.to_string()),
+            user: Some(user),
+            expires_at_utc: Some(expires_at_utc.to_string()),
+            idle_expires_at_utc: Some(idle_expires_at_utc.to_string()),
+            error_message: None,
+        }
+    }
+
+    pub fn generic_failure() -> Self {
+        Self {
+            success: false,
+            session_token: None,
+            user: None,
+            expires_at_utc: None,
+            idle_expires_at_utc: None,
+            error_message: Some(GENERIC_AUTH_ERROR_MESSAGE.into()),
+        }
+    }
+}
+
+/// Respuesta sanitizada para validación periódica o al vuelo de sesión en IPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidateSessionResponse {
+    pub is_valid: bool,
+    pub user: Option<VerifiedUserSummary>,
+    pub expires_at_utc: Option<String>,
+    pub idle_expires_at_utc: Option<String>,
+    pub reason: Option<String>,
+}
+
+impl ValidateSessionResponse {
+    pub fn valid(
+        user: VerifiedUserSummary,
+        expires_at_utc: String,
+        idle_expires_at_utc: String,
+    ) -> Self {
+        Self {
+            is_valid: true,
+            user: Some(user),
+            expires_at_utc: Some(expires_at_utc),
+            idle_expires_at_utc: Some(idle_expires_at_utc),
+            reason: None,
+        }
+    }
+
+    pub fn invalid(reason: &str) -> Self {
+        Self {
+            is_valid: false,
+            user: None,
+            expires_at_utc: None,
+            idle_expires_at_utc: None,
+            reason: Some(reason.to_string()),
+        }
+    }
+}
+
+/// Respuesta sanitizada para cierre de sesión en IPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogoutResponse {
+    pub success: bool,
+    pub message: String,
+}
+
+impl LogoutResponse {
+    pub fn success() -> Self {
+        Self {
+            success: true,
+            message: "Sesión cerrada satisfactoriamente.".to_string(),
+        }
+    }
+}

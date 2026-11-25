@@ -1,8 +1,11 @@
 pub mod crypto;
 pub mod models;
 pub mod service;
+pub mod session;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod session_tests;
 
 pub use crypto::{
     hash_password, verify_password, verify_dummy, needs_rehash, get_argon2_limiter,
@@ -12,12 +15,23 @@ pub use crypto::{
 };
 pub use models::{
     AuthenticatedUser, VerifiedUserSummary, AuthenticationFailureReason, AuthenticationResult,
-    VerifyCredentialsResponse, GENERIC_AUTH_ERROR_MESSAGE,
+    VerifyCredentialsResponse, LoginResponse, ValidateSessionResponse, LogoutResponse,
+    GENERIC_AUTH_ERROR_MESSAGE,
 };
 pub use service::{
     verify_user_credentials,
     reset_user_password, unlock_user_account, MAX_FAILED_ATTEMPTS, LOCKOUT_MINUTES,
 };
+pub use session::{
+    create_session, validate_session, revoke_session, invalidate_previous_sessions,
+    generate_session_token, hash_session_token,
+    SessionToken, CreatedSession, SessionValidationResult,
+    IDLE_TIMEOUT_MINUTES, ABSOLUTE_TIMEOUT_HOURS,
+};
 
 #[cfg(test)]
 pub use service::verify_user_credentials_with_coordination;
+#[cfg(test)]
+pub use session::{
+    create_session_with_coordination, validate_session_with_coordination, revoke_session_with_coordination,
+};
