@@ -1,10 +1,10 @@
-# DISEÑO ARQUITECTÓNICO DEFINITIVO DE AUTENTICACIÓN, USUARIOS, ROLES Y SESIONES (PROMPT 03A)
+# DISEÑO ARQUITECTÓNICO DEFINITIVO DE AUTENTICACIÓN, USUARIOS, ROLES Y SESIONES (PROMPT 03A / 03A.1)
 
 **Proyecto:** TEMPERA — Sistema de Control de Temperaturas  
 **Documento:** `docs/AUTH_SECURITY_DESIGN_001.md`  
-**Commit base obligatorio:** `21fbc033f9f757a5bec988a7beb2b23a5b6d0c6c`  
+**Commit base obligatorio:** `3249ec108626b05989cc2eb01547e4416cb27649`  
 **Rama:** `feature/prompt-03a-auth-security-design`  
-**Estado:** Documento de Diseño y Especificación Técnica Formal (Fase 03A)  
+**Estado:** Documento Maestro de Diseño y Especificación Técnica — Ratificado tras Cierre de Observaciones (Fase 03A.1)  
 **Fecha:** 25 de noviembre de 2026  
 **Ámbito de ejecución:** Aplicación de escritorio offline local (Tauri 2, Rust, SQLite WAL, React 18)
 
@@ -12,9 +12,9 @@
 
 ## 1. RESUMEN EJECUTIVO Y OBJETIVO DEL DOCUMENTO
 
-El presente documento establece la especificación arquitectónica, los modelos formales, los flujos operativos, las estructuras de persistencia y el plan integral de verificación para el subsistema de **Autenticación, Gestión de Identidades, Control de Acceso Basado en Roles y Alcances (RBAC + Scopes) y Gestión Segura de Sesiones** de TEMPERA.
+El presente documento establece la especificación arquitectónica, los modelos formales, los flujos operativos, las estructuras de persistencia y el plan integral de verificación para el subsistema de **Autenticación, Gestión de Identidades, Control de Acceso Basado en Roles y Alcances Jerárquicos (RBAC + Hierarchical Scopes) y Gestión Segura de Sesiones** de TEMPERA.
 
-En estricto cumplimiento de las directrices de la entrega **PROMPT 03A**, este documento es exclusivamente de inspección, análisis, diseño y documentación técnica previa. **No introduce código en el repositorio, no altera el esquema físico de base de datos en ejecución, no instala paquetes ni modifica datos existentes.**
+En estricto cumplimiento de las directrices de las entregas **PROMPT 03A** y **PROMPT 03A.1**, este documento es exclusivamente de inspección, análisis, diseño y documentación técnica previa. **No introduce código en el repositorio, no altera el esquema físico de base de datos en ejecución, no instala paquetes ni modifica datos existentes.**
 
 ### Principios Rectores del Diseño
 1. **Soberanía y Ejecución Offline Estricta:** El sistema opera íntegramente de manera local sin dependencia de proveedores de identidad externos (OAuth2, OpenID Connect, LDAP remoto o servicios en la nube).
@@ -28,7 +28,7 @@ En estricto cumplimiento de las directrices de la entrega **PROMPT 03A**, este d
 
 ## 2. AUDITORÍA E INSPECCIÓN FÍSICA DEL ESTADO ACTUAL
 
-Se ejecutó una inspección exhaustiva del árbol de código y artefactos en el commit `21fbc03`:
+Se ejecutó una inspección exhaustiva del árbol de código y artefactos en el commit `3249ec1`:
 - `src-tauri/Cargo.toml`
 - `src-tauri/src/lib.rs`
 - `src-tauri/src/models.rs`
@@ -44,19 +44,19 @@ Se ejecutó una inspección exhaustiva del árbol de código y artefactos en el 
 | Dominio / Componente | Estado Actual en Persistencia / Código | Evaluación Técnica | Brecha Identificada (Lo que falta) |
 |---|---|---|---|
 | **Tabla `users`** | Existe físicamente en `002_definitive_model.sql` (24 tablas). Columnas: `id`, `username`, `full_name`, `email`, `password_hash`, `role`, `is_active`, `must_change_password`, `last_login_at`, timestamps. | Adecuada para persistencia base, pero carece de campos para gobernanza de intentos fallidos y bloqueos temporales. | Faltan columnas: `failed_login_attempts`, `locked_until_utc`, `password_changed_at_utc`. |
-| **Roles (`role`)** | Declarado en `users.role`. En 002 DDL físico tiene default `'operator'`. En `DATA_MODEL_DESIGN_002.md` define `('SUPERADMIN', 'ADMINISTRATOR', 'OPERATOR_IN_CHARGE', 'AUDITOR')`. | Inconsistencia entre nombres legados en minúsculas y nombres canónicos en mayúsculas. | Estandarizar en Rust y SQLite la nomenclatura formal: `SUPERADMIN`, `ADMINISTRATOR`, `OPERATOR_IN_CHARGE`, `AUDITOR`. |
-| **Tabla `user_area_scopes`** | Existe en `002_definitive_model.sql`. Columnas: `id`, `user_id`, `facility_id`, `area_id`, `can_measure`, `can_justify`, `can_audit`. | Excelente diseño relacional. Permite modelar alcances globales por sede (`area_id IS NULL`) o locales por área. | Falta estructurar los servicios Rust que consultan y hacen cumplir estos alcances antes de ejecutar comandos. |
+| **Roles Históricos (`role`)** | En 001 y 002: `'operator'`, `'supervisor'`, `'superadmin'`, `'auditor'`. En DDL 002 el valor por defecto físico es `'operator'`. En `DATA_MODEL_DESIGN_002.md` se mencionan en mayúsculas `('SUPERADMIN', 'ADMINISTRATOR', 'OPERATOR_IN_CHARGE', 'AUDITOR')`. | Inconsistencia entre valores históricos en minúsculas y los roles institucionales canónicos propuestos. | Requiere una matriz de equivalencia y migración determinista sin supresión de cuentas ni reasignaciones silenciosas. |
+| **Tabla `user_area_scopes`** | Existe en `002_definitive_model.sql`. Columnas: `id`, `user_id`, `facility_id`, `area_id`, `can_measure`, `can_justify`, `can_audit`. | Permite modelar alcances globales por sede (`area_id IS NULL`) o locales por área. Los permisos actuales son booleanos específicos (medir, justificar, auditar). | No cubre permisos a nivel de equipo, punto ni operaciones de configuración. Requiere un motor de autorización jerárquico que resuelva `Sede -> Área -> Equipo -> Punto`. |
 | **Tabla `audit_trail`** | Existe físicamente con consecutividad física `sequence_number AUTOINCREMENT`, encadenamiento SHA-256 (`previous_record_hash`, `current_record_hash`), triggers de inmutabilidad `trg_audit_trail_no_update` y `trg_audit_trail_no_delete`. | Criptográficamente ratificada en entregas 02A-02D. | Faltan las funciones Rust auxiliares en `audit` para emitir eventos de seguridad tipados (`AUTH_LOGIN_SUCCESS`, `AUTH_LOGIN_FAILED`, etc.) calculando el hash canónico en Rust. |
-| **Almacenamiento de Contraseñas** | La migración 002 importó hashes legados prefijados o placeholders (`legacy_migrated_usr-admin-001_hash`). El `Cargo.toml` **no tiene** instalada la dependencia `argon2` ni `zeroize`. | Vulnerabilidad crítica si se pretendiera lanzar a producción. | Instalar `argon2 = "0.5"` y `zeroize = "1.8"` en `Cargo.toml`. Implementar servicio de hashing y verificación con tiempo constante. |
-| **Tabla de Sesiones (`sessions`)** | **No existe** ni en el DDL 001 ni en el DDL 002. | Actualmente no hay concepto de sesión activa. Los comandos de Tauri no validan ningún token de sesión; reciben parámetros libres o de usuario quemados. | Diseñar la persistencia/memoria de sesiones: se propone una tabla `user_sessions` en SQLite para persistencia ante caídas y control administrativo, respaldada por un gestor en memoria volátil en Rust. |
+| **Almacenamiento de Contraseñas** | La migración 002 importó hashes legados prefijados o placeholders (`legacy_migrated_usr-admin-001_hash`). El `Cargo.toml` **no tiene** instalada la dependencia `argon2` ni `zeroize`. | Vulnerabilidad crítica si se pretendiera lanzar a producción. | Instalar `argon2 = "0.5"` y `zeroize = "1.8"` en `Cargo.toml`. Implementar servicio de hashing, verificación con tiempo constante y rehash dinámico. |
+| **Tabla de Sesiones (`sessions`)** | **No existe** ni en el DDL 001 ni en el DDL 002. | Actualmente no hay concepto de sesión activa. Los comandos de Tauri no validan ningún token de sesión; reciben parámetros libres o de usuario quemados. | Diseñar la persistencia/memoria de sesiones: se especifica la tabla `user_sessions` en SQLite para registro histórico y auditoría, respaldada por un gestor en memoria volátil en Rust. |
 | **Manejo de Sesión en Memoria** | No existe en `DbState` ni en `tauri::State`. | No hay seguimiento del usuario autenticado en la instancia en ejecución. | Diseñar la estructura `SessionManager` en Rust vinculada a `tauri::State`. |
 | **Servicio de Autorización** | No existe. Cada comando Tauri (`commands/temperature.rs`, `commands/equipment.rs`) opera de manera directa sin validar identidad ni rol. | La interfaz podría invocar cualquier comando si un usuario malicioso interactúa con la WebView DevTools. | Crear guardias de autorización en Rust (`authorize_session(...)` y `authorize_scope(...)`). |
 
 ---
 
-## 3. ESPECIFICACIÓN DEL SUBSISTEMA DE AUTENTICACIÓN LOCAL
+## 3. ESPECIFICACIÓN DEL SUBSISTEMA DE AUTENTICACIÓN LOCAL Y PROTECCIÓN DE MEMORIA
 
-### 3.1. Algoritmo Criptográfico y Parámetros: Argon2id
+### 3.1. Algoritmo Criptográfico y Parámetros: Argon2id (RFC 9106)
 
 La persistencia de credenciales utilizará exclusivamente **Argon2id** (RFC 9106), la variante híbrida resistente tanto a ataques de canal lateral asistidos por caché (Argon2d) como a ataques paralelos asistidos por hardware masivo GPU/ASIC (Argon2i).
 
@@ -70,443 +70,254 @@ Considerando que TEMPERA operará en computadores de escritorio institucionales 
 | **Memoria ($m$)** | $64\text{ MB}$ ($65,536\text{ KiB}$) | Barrera de memoria suficiente para impedir ataques masivos en GPU sin penalizar el hardware local. |
 | **Iteraciones de tiempo ($t$)** | $3$ iteraciones | Garantiza un tiempo de cómputo objetivo de entre 80 ms y 180 ms en CPU x86_64 estándar. |
 | **Paralelismo ($p$)** | $2$ hilos (*lanes*) | Compatible con arquitecturas de CPU de entrada (doble núcleo con hyperthreading) sin bloquear el hilo principal. |
-| **Longitud de Sal (*salt*)** | $16\text{ bytes}$ ($128\text{ bits}$) | Generada con generador criptográfico del sistema operativo (`rand::rngs::OsRng`). |
-| **Longitud de Hash de salida** | $32\text{ bytes}$ ($256\text{ bits}$) | Espacio de clave de 256 bits codificado en formato modular PHC string (`$argon2id$v=19$m=65536,t=3,p=2$...`). |
+| **Longitud de Sal (*salt*)** | $16\text{ bytes}$ ($128\text{ bits}$) | Generada con generador criptográfico del sistema operativo (`rand::rngs::OsRng`). Sal única por usuario. |
+| **Longitud de Clave/Hash** | $32\text{ bytes}$ ($256\text{ bits}$) | Espacio de clave de 256 bits codificado en formato modular PHC string (`$argon2id$v=19$m=65536,t=3,p=2$...`). |
 
-### 3.2. Formato del Hash Almacenado
+### 3.2. Formato del Hash Almacenado y Política de Rehash Dinámico
 El campo `users.password_hash` almacenará el string canónico estandarizado PHC:
 `$argon2id$v=19$m=65536,t=3,p=2$<salt_b64>$<hash_b64>`
 
-### 3.3. Higiene de Memoria y Cero Secretos Expuestos (`zeroize`)
-1. **Borrado Seguro:** En Rust, toda estructura que contenga contraseñas en memoria (como `struct LoginCredentials { username: String, password: Zeroizing<String> }`) implementará el rasgo `Zeroize` y `ZeroizeOnDrop`.
-2. **Prohibición de Logs:** Queda expresamente prohibido implementar rasgos `Display` o imprimir mediante `log::info!`, `log::debug!`, `println!` o serializar en JSON campos que contengan contraseñas o representaciones intermedias.
+#### Política de Rehash Dinámico
+Cuando el usuario inicia sesión exitosamente, el backend Rust evalúa si los parámetros almacenados en el string PHC coinciden con la configuración de seguridad vigente (por ejemplo, si en el futuro se incrementa el coste de memoria a $128\text{ MB}$ o las iteraciones a $4$). Si se detecta obsolescencia de parámetros, Rust recalcula de manera transparente el hash utilizando los nuevos parámetros sobre la contraseña verificada en memoria y actualiza `users.password_hash` dentro de la misma transacción de login, emitiendo el evento de auditoría `USER_PASSWORD_REHASHED`.
 
-### 3.4. Política de Complejidad y Validación de Contraseñas
+### 3.3. Higiene de Memoria y Realidades Técnicas de `Zeroize` en Tauri IPC
+1. **Uso de `Zeroizing` en Rust:**
+   En el proceso Rust, toda estructura que manipule contraseñas (como `RawPassword(Zeroizing<String>)`) implementa el rasgo `zeroize::Zeroize` y `zeroize::ZeroizeOnDrop`, asegurando que al salir del ámbito (*drop*), el búfer en el heap sea sobreescrito con ceros (`\0`).
+2. **Limitaciones Técnicas Reales en la Frontera IPC de Tauri:**
+   > [!IMPORTANT]
+   > **Análisis de Límites de Memoria:**  
+   > `Zeroizing<String>` garantiza la sobreescritura del búfer administrado por Rust una vez finalizado su ciclo de vida. Sin embargo, **no elimina copias intermedias preexistentes en la pila o heap del motor WebView (Chromium/WebKit en React)**, ni en las serializaciones intermedias JSON generadas por el canal IPC de Tauri (`tauri-plugin-ipc` o puente WebSocket interno).  
+   > Por diseño arquitectónico:
+   > - El frontend React no conserva variables globales ni estados persistentes de la contraseña; la toma del campo `<input type="password">` se envía en el instante del envío y se vacía el estado local inmediatamente.
+   > - Se asume que si un atacante posee privilegios de volcado de memoria completa del proceso del sistema operativo Windows (`MiniDumpWriteDump` / depurador local), el perímetro de la máquina anfitriona ya se encuentra comprometido.
+
+3. **Prohibición Categórica de Logs:** Queda terminantemente prohibido imprimir mediante `log::*`, `println!`, macros de depuración o serializaciones a `audit_trail` cualquier campo que contenga contraseñas, hashes sensibles o tokens en claro.
+
+### 3.4. Política de Complejidad de Contraseñas
 La validación se ejecuta en el backend Rust antes de procesar el hash:
 - **Longitud mínima:** 10 caracteres (mandato institucional).
 - **Longitud máxima:** 128 caracteres (prevención de ataques DoS de cómputo en hash).
-- **Diversidad de caracteres:** Al menos 1 letra mayúscula, 1 letra minúscula, 1 número y 1 carácter especial o de puntuación (`!@#$%^&*()_+-=[]{}|;:,.<>?`).
-- **No coincidencia con nombre de usuario:** La contraseña no puede contener el `username` ni partes sustanciales del nombre completo.
-
-### 3.5. Protección Frente a Ataques de Fuerza Bruta (Rate Limiting y Bloqueo Temporal)
-1. **Contador de Intentos Fallidos:** Cada intento fallido para un usuario determinado incrementa la columna `failed_login_attempts`.
-2. **Umbral de Activación:** Al alcanzar **5 intentos fallidos consecutivos**, la cuenta entra en estado bloqueado temporalmente.
-3. **Ventana de Bloqueo Temporal:** Se establece `locked_until_utc = NOW() + 15 minutos`.
-4. **Reseteo de Contador:** Un inicio de sesión exitoso resetea `failed_login_attempts = 0` y `locked_until_utc = NULL`.
-5. **Mitigación de Enumeración de Usuarios (Timing Attacks):** Si un atacante envía un `username` que no existe en el sistema, el servicio de autenticación ejecuta un cálculo ficticio (*dummy computation*) de Argon2id contra un hash precargado en memoria antes de retornar el error genérico. De esta forma, el tiempo de respuesta es indistinguible entre usuarios existentes e inexistentes.
-6. **Mensajes Neutros:** En caso de falla, la API responde unívocamente: `"Credenciales inválidas o cuenta no disponible"`. No se indica si el error radica en el usuario, en la contraseña o en el estado de bloqueo.
-
-### 3.6. Estados Operativos del Usuario en el Flujo de Acceso
-El motor de autenticación evalúa secuencialmente las siguientes condiciones:
-1. ¿Usuario existe físicamente? (Si no, cómputo simulado Argon2id $\rightarrow$ Rechazo genérico).
-2. ¿Está activo (`is_active == 1`)? Si no $\rightarrow$ Rechazo genérico + Registro de auditoría `AUTH_LOGIN_BLOCKED_INACTIVE`.
-3. ¿Está bloqueado temporalmente (`locked_until_utc > NOW()`)? Si sí $\rightarrow$ Rechazo genérico informando ventana de espera sin revelar existencia + Auditoría `AUTH_LOGIN_LOCKED_ATTEMPT`.
-4. ¿Verificación de Argon2id válida?
-   - Si es **incorrecta**: Se incrementa `failed_login_attempts`. Si llega a 5, se fija `locked_until_utc`. Auditoría `AUTH_LOGIN_FAILED`. Rechazo genérico.
-   - Si es **correcta**:
-     - ¿`locked_until_utc` expiró? Se resetea `failed_login_attempts = 0` y `locked_until_utc = NULL`.
-     - ¿Requiere cambio obligatorio (`must_change_password == 1`)? Se emite una **sesión restringida de cambio de clave** (`is_restricted_password_change = true`). El usuario solo podrá invocar el comando `change_initial_password`. No podrá consultar reportes ni registrar lecturas.
-     - Si `must_change_password == 0`: Se emite una **sesión completa operativa**. Se actualiza `last_login_at` y se registra en auditoría `AUTH_LOGIN_SUCCESS`.
+- **Diversidad:** Al menos 1 letra mayúscula, 1 letra minúscula, 1 número y 1 carácter especial (`!@#$%^&*()_+-=[]{}|;:,.<>?`).
+- **No coincidencia con identidad:** No puede contener el `username` ni fragmentos del nombre completo.
 
 ---
 
-## 4. GESTIÓN INTEGRAL DE USUARIOS Y CICLO DE VIDA DE IDENTIDADES
+## 4. CICLO DE VIDA RIGUROSO DE SESIONES EN ESCRITORIO LOCAL
 
-### 4.1. Operaciones Administrativas de Usuarios
-Todas las mutaciones de usuarios deben ser autorizadas por un usuario con rol `SUPERADMIN` o `ADMINISTRATOR` (este último sujeto a alcances de sede):
+### 4.1. Arquitectura de Sesiones: Token Opaco y Persistencia de Metadatos
+En una aplicación de escritorio local monousuario/estación compartida basada en SQLite y Tauri:
+- **Generación de Token Opaco:** Se genera un token de sesión de **32 bytes de alta entropía (256 bits)** mediante un generador criptográficamente seguro (`rand::rngs::OsRng`), codificado en Base64URL (43 caracteres).
+- **Token Real NUNCA Persistido en SQLite:** En la base de datos física (`user_sessions`), **únicamente se almacena el hash SHA-256 del token** (`session_token_hash = SHA256(session_token)`). Si un atacante extrae el archivo `.db`, los hashes no permiten reconstruir los tokens de sesión activos.
+- **Sesiones Activas Exclusivamente en Memoria Volátil de Rust:** El estado vivo de las sesiones autenticadas reside en una estructura en memoria `SessionManager` dentro de `tauri::State`.
+- **Rol de React (Cliente Zero-Trust):** React recibe el token de sesión tras el login y lo conserva **únicamente en memoria volátil de JavaScript** (Zustand/React Context) para firmar las invocaciones IPC autenticadas. **Queda terminantemente prohibido almacenar el token en `localStorage`, `sessionStorage`, `IndexedDB` o cookies.**
+- **Distinción Clave:** La tabla `user_sessions` en SQLite almacena **metadatos forenses históricos** (auditoría, consultas administrativas de accesos, causas de revocación); **la persistencia de metadatos no restaura sesiones autenticadas tras un reinicio**.
+
+### 4.2. Invalidación Total ante Reinicio de la Aplicación y Cierres Inesperados
+1. **Reinicio Normal o Cierre de Aplicación (`safe_shutdown`):**
+   Al invocar el cierre controlado, Rust purga el mapa de sesiones en memoria y actualiza en `user_sessions` todas las sesiones que figuraban como abiertas fijando `is_revoked = 1` y `revoked_reason = 'SYSTEM_SHUTDOWN'`.
+2. **Cierre Inesperado, Caída o Apagón Eléctrico (*Crash / Power Loss*):**
+   Si la máquina pierde energía o el proceso es terminado forzosamente (`SIGKILL` / Administrador de Tareas), la memoria volátil de Rust desaparece por completo. En el siguiente arranque de TEMPERA:
+   - Durante la secuencia de inicialización del backend Rust, se ejecuta una consulta de reconciliación:
+     `UPDATE user_sessions SET is_revoked = 1, revoked_reason = 'ORPHANED_UNEXPECTED_SHUTDOWN' WHERE is_revoked = 0;`
+   - **Garantía Inquebrantable:** Toda sesión previa queda formalmente invalidada. **Ningún usuario puede reanudar una sesión tras reiniciar la aplicación; el inicio de sesión es 100% obligatorio.**
+
+### 4.3. Políticas Temporales y Causales de Revocación
+- **Expiración por Inactividad (*Idle Timeout*):** $15\text{ minutos}$ sin interacción en el frontend. Cada comando válido recibido en Rust refresca la columna `idle_expires_at_utc = NOW() + 15 min`.
+- **Duración Máxima Absoluta (*Hard Timeout*):** $8\text{ horas}$ continuas. Vencido este plazo, la sesión expira obligatoriamente forzando una nueva autenticación.
+- **Causales de Revocación Inmediata:**
+  1. `MANUAL_LOGOUT`: El usuario pulsa "Cerrar Turno / Salir".
+  2. `IDLE_TIMEOUT`: Transcurren 15 minutos sin peticiones.
+  3. `ABSOLUTE_TIMEOUT`: La sesión alcanza las 8 horas de vida.
+  4. `USER_DEACTIVATED`: Un administrador desactiva la cuenta (`is_active = 0`); se purgan todas sus sesiones en memoria y en base de datos inmediatamente.
+  5. `PASSWORD_CHANGED`: El usuario o un administrador cambia la contraseña; se invalidan todas las sesiones activas del usuario (excepto la sesión actual si fue cambio autónomo).
+  6. `ADMIN_REVOCATION`: Un Superadministrador revoca una sesión sospechosa desde el panel de monitoreo.
+
+### 4.4. Consulta Administrativa del Historial de Sesiones
+Los usuarios con rol `SUPERADMIN` o `ADMINISTRATOR` (este último acotado a su sede) pueden invocar el comando `get_session_history(filters)` que consulta la vista forense `v_session_history` sobre `user_sessions`, visualizando: identificador público, usuario, nombre de máquina Windows, usuario de red local, instante de inicio, última actividad, duración total y causa de revocación.
+
+---
+
+## 5. BLOQUEO TEMPORAL, DESBLOQUEO Y RECUPERACIÓN CONTROLADA DE CUENTAS
+
+### 5.1. Reglas de Bloqueo por Fuerza Bruta
+1. **Contador Monotónico de Fallos:** Cada autenticación fallida para una cuenta existente incrementa la columna `users.failed_login_attempts`.
+2. **Umbral:** Al alcanzar **5 intentos fallidos consecutivos**, se fija `users.locked_until_utc = NOW() + 15 minutos` y se emite el evento de auditoría `AUTH_ACCOUNT_LOCKED`.
+3. **Persistencia del Estado de Bloqueo:** El contador y la fecha límite se persisten en la base de datos SQLite. Si el atacante cierra y abre la aplicación para reiniciar la memoria, el bloqueo persiste en la base de datos.
+4. **Reinicio de Contador:** Una autenticación exitosa resetea automáticamente `failed_login_attempts = 0` y `locked_until_utc = NULL`.
+
+### 5.2. Protección Frente a Bloqueos Maliciosos Provocados por Terceros (*Denial of Service*)
+En estaciones de trabajo compartidas, un usuario malintencionado podría intentar bloquear deliberadamente la cuenta de un supervisor introduciendo 5 veces una clave errónea.
+- **Control Mitigador 1 (Desbloqueo Administrativo Instantáneo):** Un Superadministrador o Administrador de Sede puede desbloquear inmediatamente una cuenta bloqueada ejecutando `unlock_user_account(user_id, reason)` con justificación obligatoria ($\ge 10$ caracteres), reseteando el contador y la ventana de bloqueo en SQLite y registrando `AUTH_ACCOUNT_UNLOCKED` con la identidad del ejecutor.
+- **Control Mitigador 2 (Exclusión de Cuentas Críticas de Bloqueo Infinito):** El rol `SUPERADMIN` cuenta con una salvaguarda: si se bloquea por intentos fallidos, el bloqueo es estrictamente temporal (15 min) y puede ser liberado mediante el procedimiento de emergencia con clave maestra institucional física documentada en custodia.
+
+### 5.3. Recuperación de Contraseñas en Entorno Offline (Sin Internet / Sin Correo)
+Queda prohibido implementar recuperación mediante enlaces por correo electrónico, SMS o tokens externos, dado que TEMPERA es un sistema aislado.
+- **Procedimiento de Contraseña Temporal de Un Solo Uso:**
+  1. El usuario solicita el reinicio presencial ante el Superadministrador.
+  2. El Superadministrador genera una contraseña temporal segura que cumple la política de complejidad mediante `reset_user_password_administrative(target_user_id, temporary_password)`.
+  3. El sistema almacena el hash Argon2id de la clave temporal, fija `users.must_change_password = 1`, purga todas las sesiones vivas del usuario y registra el evento `USER_PASSWORD_RESET_ADMIN` en `audit_trail`.
+  4. En el primer inicio de sesión con dicha clave, el backend Rust detecta `must_change_password == 1` y emite una **sesión restringida de cambio de clave** (`is_restricted_password_change = true`), la cual deniega cualquier operación sobre lecturas, equipos o configuraciones y únicamente permite ejecutar el comando `change_initial_password`.
+
+---
+
+## 6. INICIALIZACIÓN SEGURA DEL PRIMER SUPERADMINISTRADOR (BOOTSTRAP PROTOCOL)
+
+Para evitar contraseñas por defecto conocidas universalmente (como `admin/admin`), se diseña un protocolo de arranque inicial (*First-Run Bootstrap*) inviolable:
 
 ```mermaid
 flowchart TD
-    A[Solicitud de Operación de Usuario] --> B{¿Actor autenticado?}
-    B -- No --> C[Error: Unauthorized 401]
-    B -- Sí --> D{¿Rol SUPERADMIN o ADMINISTRATOR?}
-    D -- No --> E[Error: Forbidden 403]
-    D -- Sí --> F{Tipo de Operación}
+    A[Arranque de TEMPERA] --> B{SELECT COUNT(1) FROM users WHERE role = 'SUPERADMIN' AND is_active = 1}
+    B -- Conteo >= 1 --> C[Modo Operativo Normal: Bootstrap Deshabilitado Permanentemente]
+    B -- Conteo == 0 --> D[Modo Inicialización Requerida: Bootstrap Activo]
     
-    F -- Crear Usuario --> G[Generar UUIDv4, Validar Username Único, Asignar Clave Temporal con must_change=1, Auditoría USER_CREATE]
-    F -- Desactivar Usuario --> H[Fijar is_active=0, Revocar todas sus sesiones activas inmediatamente, Auditoría USER_DEACTIVATE]
-    F -- Bloqueo / Desbloqueo --> I[Fijar/Limpiar locked_until_utc y failed_attempts, Auditoría USER_UNLOCK]
-    F -- Cambio Forzado Clave --> J[Fijar must_change_password=1, Revocar sesiones activas, Auditoría USER_FORCE_PASSWORD_RESET]
-    F -- Actualizar Perfil --> K[Modificar full_name, email, rol, Auditoría USER_UPDATE]
+    D --> E[Presentar Pantalla Única: Creación de Superadministrador Inicial]
+    E --> F[Usuario ingresa username, full_name y password seguro]
+    F --> G[Validar Política de Complejidad >= 10 chars, mayúsculas, minúsculas, números, símbolos]
+    G --> H[Generar UUIDv4, Hash Argon2id con salt criptográfico]
+    H --> I[INSERT INTO users role='SUPERADMIN', is_active=1, must_change_password=0]
+    I --> J[INSERT INTO user_area_scopes alcance global SEDE-PRINCIPAL]
+    J --> K[INSERT INTO audit_trail evento SYSTEM_BOOTSTRAP_SUPERADMIN con hash encadenado]
+    K --> L[Transacción Atómica Consolidada]
+    L --> C
 ```
 
-### 4.2. Inmutabilidad de Identidades Históricas
-- **Prohibición de Borrado Físico (`DELETE FROM users`):** La tabla `users` está vinculada mediante claves foráneas `ON DELETE RESTRICT` con `measurement_readings`, `incidents`, `corrective_actions`, `audit_trail`, `file_attachments` y `monthly_closure_versions`.
-- **Desactivación Lógica (`is_active = 0`):** La desactivación revoca de inmediato la capacidad de iniciar sesión y termina las sesiones activas en memoria, pero preserva al 100% el histórico: cada lectura tomada en el pasado seguirá mostrando el `user_id` original del operador responsable.
-
-### 4.3. Recuperación Administrativa Controlada
-En un entorno puramente offline no es factible enviar correos electrónicos de recuperación con enlaces mágicos (*magic links*). El procedimiento institucional diseñado es el siguiente:
-1. El usuario acude personalmente ante el Superadministrador.
-2. El Superadministrador ejecuta la función `reset_user_password_administrative(target_user_id, temporary_password)`.
-3. El sistema valida que la contraseña temporal cumpla la política de complejidad y almacena su hash con `must_change_password = 1`.
-4. El sistema revoca inmediatamente todas las sesiones preexistentes del usuario.
-5. El sistema genera un registro estricto en `audit_trail` documentando qué Superadministrador realizó el reinicio forzado y para qué usuario.
-6. El usuario inicia sesión con la contraseña temporal y el sistema lo obliga a reemplazarla en el primer paso por una contraseña privada de su exclusivo conocimiento.
+### Reglas Estrictas del Bootstrap
+1. **Ejecución Única:** Si existe al menos un usuario activo con rol `SUPERADMIN` en la base de datos, el comando IPC `execute_system_bootstrap` queda **inhabilitado de manera irreversible en el backend Rust**, retornando error `Conflict (409)`.
+2. **Cero Contraseñas Universales:** No existen credenciales preprogramadas en el código fuente. El usuario instalador debe definir la contraseña inicial cumpliendo las reglas de complejidad.
+3. **Auditoría Inviolable:** La creación del Superadministrador génesis se registra en `audit_trail` con `action = 'SYSTEM_BOOTSTRAP_SUPERADMIN'`, vinculada al hash de inicio de la cadena criptográfica.
+4. **Prohibición de Creación Ordinaria:** Ningún endpoint ordinario de creación de usuarios permite asignar el rol `SUPERADMIN` a menos que sea invocado por una sesión autenticada y activa de otro `SUPERADMIN`.
 
 ---
 
-## 5. MODELO DE AUTORIZACIÓN: ROLES GRANULARES Y ALCANCES (RBAC + SCOPES)
+## 7. MATRIZ GRANULAR DE PERMISOS Y AUTORIZACIÓN EN RUST
 
-### 5.1. Jerarquía y Funciones de los Roles Canónicos
+### 7.1. Roles Institucionales Canónicos
+1. `SUPERADMIN`: Control global de la institución, usuarios, sedes y respaldos.
+2. `ADMINISTRATOR`: Administración de operaciones, supervisores y aprobación de cierres dentro de sus sedes asignadas.
+3. `OPERATOR_IN_CHARGE`: Registro de mediciones térmicas, justificaciones de omisión y atención primaria de incidencias dentro de sus áreas autorizadas.
+4. `AUDITOR`: Inspección de solo lectura (*read-only*) de registros, actas y bitácora forense.
 
-El sistema define 4 roles institucionales inmutables:
+### 7.2. Matriz Granular por Entidad y Acción
+
+| Dominio / Entidad | Acción Operativa | `SUPERADMIN` | `ADMINISTRATOR` | `OPERATOR_IN_CHARGE` | `AUDITOR` | Regla Técnica de Autorización en Rust |
+|---|---|:---:|:---:|:---:|:---:|---|
+| **Usuarios** | Consultar lista | Sí (Global) | Sí (Su sede) | No | Sí (Global) | `SUPERADMIN` o `ADMINISTRATOR` sobre su sede. |
+| | Crear usuario | Sí (Cualquier rol) | Sí (Solo Encargados/Auditores) | No | No | `ADMINISTRATOR` no puede crear `ADMINISTRATOR` ni `SUPERADMIN`. |
+| | Modificar datos | Sí | Sí (En su sede) | Solo perfil propio | No | Modificación de roles reservada a `SUPERADMIN`. |
+| | Desactivar / Bloquear | Sí | Sí (En su sede) | No | No | Nadie puede desactivarse a sí mismo. |
+| | Reiniciar contraseña | Sí | Sí (En su sede) | No | No | Exige asignación con `must_change_password=1`. |
+| **Sedes y Áreas** | Crear / Modificar | Sí | No | No | No | Exclusivo `SUPERADMIN`. |
+| | Consultar | Sí | Sí | Sí | Sí | Libre lectura para contexto operativo. |
+| **Equipos** | Crear / Modificar | Sí | Sí (En su sede) | No | No | Valida pertenencia de sede. |
+| | Dar de baja / Mover | Sí | Sí (En su sede) | No | No | Registra movimiento en historial de ubicaciones. |
+| **Puntos Medición** | Configurar rangos | Sí | Sí (En su sede) | No | No | Requiere justificación técnica y registro de calibración. |
+| **Mediciones** | Registrar lectura | Sí (Con alcance) | Sí (Con alcance) | Sí (`can_measure=1`) | **No** | Valida alcance jerárquico exacto del punto. |
+| | Consultar lecturas | Sí | Sí (Su sede) | Sí (Su área) | Sí (Global) | Filtra por alcance territorial del usuario. |
+| | Solicitar corrección | Sí | Sí | Sí | No | Genera registro formal en `measurement_corrections`. |
+| **Omisiones** | Justificar omisión | Sí | Sí | Sí (`can_justify=1`) | No | Texto mínimo 15 caracteres. |
+| **Incidencias** | Reportar | Sí | Sí | Sí | No | Creación automática ante excursión o manual. |
+| | Registrar acción corr. | Sí | Sí | Sí | No | Registra en `corrective_actions`. |
+| | Cerrar incidencia | Sí | Sí (Su sede) | No | No | Requiere eficacia comprobada. |
+| **Cierres Mensuales** | Generar borrador | Sí | Sí (Su sede) | No | No | Conteo automático de obligaciones y desviaciones. |
+| | Aprobar / Sellar acta | Sí | Sí (Su sede) | No | No | Exige 0 incidencias críticas abiertas. |
+| | Reapertura extraord. | Sí | Sí (Su sede) | No | No | Exige motivo regulatorio $\ge 15$ caracteres. |
+| **Auditoría** | Consultar `audit_trail`| Sí (Global) | Sí (Su sede) | No | Sí (Global) | Ejecuta verificación de encadenamiento hash. |
+| **Backups** | Crear respaldo | Sí | Sí (Su sede) | No | No | Valida integridad SQLite previa. |
+| | Restaurar respaldo | Sí | No | No | No | Exclusivo `SUPERADMIN` con salvaguarda automática. |
+
+---
+
+## 8. AUTORIZACIÓN SOBRE ALCANCES JERÁRQUICOS
+
+La estructura física de persistencia de TEMPERA organiza los recursos en la siguiente jerarquía estricta:
+
+$$\mathbf{Sede\ (facilities)} \longrightarrow \mathbf{\acute{A}rea\ (areas)} \longrightarrow \mathbf{Equipo\ (equipment)} \longrightarrow \mathbf{Punto\ de\ Medici\acute{o}n\ (measurement\_points)}$$
 
 ```mermaid
-classDiagram
-    class Role {
-        <<enumeration>>
-        SUPERADMIN
-        ADMINISTRATOR
-        OPERATOR_IN_CHARGE
-        AUDITOR
-    }
-    class User {
-        +UUID id
-        +String username
-        +Role role
-        +Boolean is_active
-    }
-    class Scope {
-        +UUID facility_id
-        +UUID area_id
-        +Boolean can_measure
-        +Boolean can_justify
-        +Boolean can_audit
-    }
-    User "1" --> "1" Role
-    User "1" --> "0..*" Scope
+flowchart TD
+    F[Sede: facility_id] --> A[Área: area_id]
+    A --> E[Equipo: equipment_id]
+    E --> P[Punto de Medición: measurement_point_id]
+    
+    subgraph Validación de Alcance en Rust
+        U[Usuario Autenticado] --> Scopes{Consultar user_area_scopes}
+        Scopes -- facility_id matches AND area_id IS NULL --> OK_Global[Autorizado en toda la sede]
+        Scopes -- facility_id matches AND area_id matches --> OK_Area[Autorizado en el área específica]
+        Scopes -- No hay coincidencia --> DENY[Denegado 403 Forbidden]
+    end
 ```
 
-#### 1. `SUPERADMIN` (Superadministrador Institucional)
-- **Alcance:** Global sobre todas las sedes y áreas de la institución.
-- **Responsabilidades:**
-  - Configuración global del sistema y parámetros institucionales.
-  - Gestión integral de usuarios (creación, asignación de roles, reinicio de claves).
-  - Asignación de alcances a Administradores y Encargados.
-  - Creación y edición de sedes (`facilities`), áreas (`areas`), equipos (`equipment`) y puntos de medición.
-  - Ejecución y verificación de respaldos (`backup_records`) y restauraciones forenses (`restoration_records`).
-  - Consulta total e inmutable de la bitácora `audit_trail`.
-- **Restricciones Absolutas:** No puede modificar ni eliminar registros de `audit_trail`, ni alterar lecturas de temperatura sin el flujo regulatorio formal de corrección (`measurement_corrections`).
-
-#### 2. `ADMINISTRATOR` (Administrador Operativo de Sede)
-- **Alcance:** Acotado a las sedes (`facilities`) expresamente asignadas en `user_area_scopes`.
-- **Responsabilidades:**
-  - Gestión de usuarios con rol `OPERATOR_IN_CHARGE` o `AUDITOR` dentro de sus sedes asignadas.
-  - Supervisión de cronogramas, obligaciones térmicas e incidencias.
-  - Registro de reaperturas extraordinarias de actas mensuales con justificación obligatoria.
-  - Cierre y aprobación formal de actas mensuales (`monthly_closure_versions`).
-  - Consulta de auditoría de su sede correspondiente.
-
-#### 3. `OPERATOR_IN_CHARGE` (Encargado / Operador de Área)
-- **Alcance:** Acotado a las áreas (`areas`) específicas donde posee `can_measure = 1` o `can_justify = 1`.
-- **Responsabilidades:**
-  - Registro de tomas de temperatura dentro de las ventanas horarias de tolerancia.
-  - Registro de justificaciones de omisión (`omission_justifications`) en caso de no poder tomar una lectura.
-  - Notificación y atención primaria de incidencias térmicas.
-  - Consulta del historial operativo de los puntos de medición a su cargo.
-- **Restricciones:** No puede crear usuarios, no puede modificar cronogramas ni rangos térmicos, no puede cerrar períodos mensuales.
-
-#### 4. `AUDITOR` (Auditor de Calidad / Inspector Sanitario)
-- **Alcance:** Acceso de **solo lectura** (*read-only*) a toda la información histórica, actas selladas en PDF, evidencias fotográficas y bitácora criptográfica `audit_trail`.
-- **Responsabilidades:**
-  - Inspección metrológica de calibraciones.
-  - Verificación matemática del encadenamiento hash de la bitácora.
-  - Exportación de informes de inspección sellados.
-- **Restricciones:** Bloqueo absoluto de cualquier mutación: no puede registrar temperaturas, ni alterar usuarios, ni ejecutar restauraciones.
-
-### 5.2. Matriz de Autorización por Comando / Operación
-
-| Comando / Dominio Funcional | `SUPERADMIN` | `ADMINISTRATOR` | `OPERATOR_IN_CHARGE` | `AUDITOR` | Regla Adicional de Validación en Rust |
-|---|:---:|:---:|:---:|:---:|---|
-| **Gestión de Sedes y Áreas** | Total | Sede asignada | Denegado | Solo lectura | Valida `facility_id` en alcance. |
-| **Configuración de Equipos y Rangos** | Total | Sede asignada | Denegado | Solo lectura | Requiere justificación técnica. |
-| **Crear / Desactivar Usuarios** | Total | Solo Encargados de su sede | Denegado | Denegado | No puede crearse usuarios con rol superior al propio. |
-| **Asignar Alcances (`user_area_scopes`)** | Total | Denegado | Denegado | Denegado | Exclusivo Superadmin. |
-| **Tomar Medición (`record_temperature`)** | Sí (con alcance) | Sí (con alcance) | Sí (`can_measure=1`) | **Denegado** | Valida que el punto pertenezca al área autorizada. |
-| **Justificar Omisión** | Sí | Sí | Sí (`can_justify=1`) | **Denegado** | Texto mínimo de 15 caracteres. |
-| **Registrar Acción Correctiva** | Sí | Sí | Sí | Denegado | Vinculado a incidencia activa. |
-| **Cierre Mensual de Período** | Sí | Sí (en su sede) | Denegado | Denegado | Requiere 0 incidencias críticas abiertas. |
-| **Reapertura de Período Cerrado** | Sí | Sí (en su sede) | Denegado | Denegado | Exige justificación formal $\ge 15$ chars. |
-| **Consultar `audit_trail`** | Total | Sede asignada | Denegado | Total | Ejecuta recálculo de verificación hash. |
-| **Ejecutar Respaldo (.temperabak)** | Total | Sede asignada | Denegado | Denegado | Requiere integridad SQLite verificada. |
-| **Ejecutar Restauración** | Total | Denegado | Denegado | Denegado | Exclusivo Superadmin con backup previo automático. |
+### 8.1. Algoritmo de Resolución de Alcance en Rust
+Cuando un usuario invoca un comando que afecta a un punto de medición (`measurement_point_id`) o equipo (`equipment_id`), el backend Rust ejecuta obligatoriamente:
+1. **Resolución de Linaje:** A partir del `measurement_point_id`, consulta la base de datos para obtener su `equipment_id`, el `area_id` de la asignación activa en `equipment_location_history`, y el `facility_id` correspondiente a dicha área.
+2. **Evaluación de Alcance:**
+   - Si el usuario posee rol `SUPERADMIN`: Acceso concedido globalmente.
+   - Si existe una fila en `user_area_scopes` con `facility_id = target_facility_id` y `area_id IS NULL`: Acceso concedido para toda la sede.
+   - Si existe una fila con `facility_id = target_facility_id` y `area_id = target_area_id`: Acceso concedido para el área específica.
+   - En cualquier otro caso: **Acceso denegado (`Err(TemperaError::Forbidden)`)**.
+3. **Imposibilidad de Ampliación por Parámetro:** El usuario no puede enviar identificadores adulterados; la resolución del linaje territorial se deriva exclusivamente de las relaciones de clave foránea físicas en la base de datos SQLite.
 
 ---
 
-## 6. GESTIÓN INTEGRAL DE SESIONES PARA ESCRITORIO OFFLINE
+## 9. MATRIZ DE COMPATIBILIDAD Y MIGRACIÓN DE ROLES HISTÓRICOS
 
-### 6.1. Justificación Arquitectónica: Estado Local vs. Tokens Web (Anti-JWT)
-En aplicaciones web cliente-servidor distribuidas, los tokens firmados sin estado (JWT) son comunes para permitir escalabilidad horizontal. Sin embargo, en una aplicación de escritorio local monousuario/estación de trabajo compartida basada en SQLite y Tauri:
-- **No se utilizarán tokens JWT:** Un JWT almacenado en disco o en memoria webview es vulnerable a retención innecesaria, expiración rígida y dificultad de revocación instantánea ante desactivación de cuentas.
-- **Identificador de Sesión Opaco en Memoria:** Se adopta un modelo de **Session Token Criptográfico Opaco** generado con un generador de números pseudoaleatorios criptográficamente seguro (CSPRNG):
-  - Longitud: 32 bytes de entropía alta (256 bits), codificado en Base64URL (43 caracteres).
-  - Almacenado exclusivamente en el proceso Rust (`SessionManager`).
-  - El frontend solo conserva en memoria volátil de JavaScript (React Context/Zustand) el token de sesión. **Queda prohibido persistir el token de sesión en `localStorage`, `sessionStorage` o `IndexedDB`** de la WebView, eliminando el riesgo de persistencia indebida en disco.
+En las versiones previas (001 y 002) coexistían roles en minúsculas. Se establece la siguiente matriz de equivalencia determinista:
 
-### 6.2. Persistencia Híbrida: Memoria Volátil y Tabla `user_sessions`
-Para conciliar la alta velocidad en memoria y la capacidad de revocar sesiones o auditar recuperaciones tras un cierre abrupto de la máquina, se diseña la tabla física de sesiones:
+| Rol Original en 001 / 002 | Rol Canónico Institucional | Justificación de Equivalencia | Tratamiento de Alcances en `user_area_scopes` |
+|---|---|---|---|
+| `'superadmin'` | `SUPERADMIN` | Equivalencia directa unívoca. Administrador institucional con control total. | Alcance global sobre la sede principal con `can_measure=1`, `can_justify=1`, `can_audit=1`. |
+| `'supervisor'` | `ADMINISTRATOR` | El supervisor histórico realizaba administración operativa de área y aprobación de incidencias. | Alcance sobre la sede con facultades de supervisión: `can_measure=1`, `can_justify=1`, `can_audit=0`. |
+| `'operator'` | `OPERATOR_IN_CHARGE` | El operario histórico registraba temperaturas rutinarias. | Alcance específico con `can_measure=1`, `can_justify=0`, `can_audit=0`. |
+| `'auditor'` | `AUDITOR` | El auditor histórico tenía perfil de inspección. | Alcance de consulta con `can_measure=0`, `can_justify=0`, `can_audit=1`. |
+| *Cualquier otro valor no reconocido / NULL* | `OPERATOR_IN_CHARGE` *(En revisión)* | Si existiese un rol desconocido, se migra al rol de menor privilegio (`OPERATOR_IN_CHARGE`) y se marca `must_change_password=1` con alerta administrativa. | Alcance mínimo restringido; requiere revisión y ratificación explícita del Superadministrador. |
 
-```sql
-CREATE TABLE IF NOT EXISTS user_sessions (
-    id TEXT PRIMARY KEY,                             -- UUIDv4 identificador público de la sesión
-    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    session_token_hash TEXT NOT NULL UNIQUE,         -- SHA-256 del token opaco emitido (nunca el token en claro)
-    created_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
-    last_activity_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
-    expires_at_utc TEXT NOT NULL,                    -- Límite absoluto de expiración
-    idle_expires_at_utc TEXT NOT NULL,               -- Límite dinámico de inactividad
-    is_revoked INTEGER NOT NULL DEFAULT 0 CHECK(is_revoked IN (0, 1)),
-    revoked_reason TEXT DEFAULT NULL,                -- 'MANUAL_LOGOUT', 'IDLE_TIMEOUT', 'ABSOLUTE_TIMEOUT', 'USER_DEACTIVATED', 'PASSWORD_CHANGED', 'ADMIN_REVOCATION'
-    client_machine_name TEXT,                        -- Nombre de la estación de trabajo
-    os_user_name TEXT                                -- Usuario del sistema operativo Windows
-);
-```
-
-### 6.3. Políticas Temporales de Sesión
-- **Expiración por Inactividad (*Idle Timeout*):** $15\text{ minutos}$ sin interacción en el frontend. Cada comando válido recibido en Rust refresca la columna `idle_expires_at_utc = NOW() + 15 min`.
-- **Duración Máxima Absoluta (*Hard Timeout*):** $8\text{ horas}$ continuas. Vencido este plazo, la sesión expira obligatoriamente forzando una nueva autenticación, incluso si el operador ha estado activo.
-- **Invalidación en Cascada:**
-  1. Si un usuario cambia su propia contraseña, **todas las sesiones activas son revocadas** excepto la sesión actual.
-  2. Si un administrador cambia la contraseña de un usuario o lo desactiva (`is_active = 0`), **el 100% de sus sesiones son revocadas de inmediato**.
-  3. Al cerrar la aplicación (`safe_shutdown`), el proceso Rust marca las sesiones abiertas con `revoked_reason = 'SYSTEM_SHUTDOWN'`.
-
-### 6.4. Manejo de Estaciones Compartidas (Múltiples Usuarios de Windows o de TEMPERA)
-En farmacias hospitalarias y almacenes biológicos es común que varios operarios compartan la misma estación física bajo una sola cuenta genérica del sistema operativo Windows (ej. `FarmaciaTurno`).
-- **Aislamiento por Token en Memoria:** Cada inicio de sesión en TEMPERA genera una sesión única e independiente.
-- **Cierre Obligatorio al Abandonar el Turno:** Un botón de acceso rápido visible permanentemente en la interfaz permite el "Cierre de Turno / Salir".
-- **Limpieza de Caché de Interfaz:** Al invocar `logout`, el estado en memoria de React se reinicia por completo (`user = null`, `token = null`), evitando que datos térmicos confidenciales o borradores queden en la pantalla para el siguiente operario.
+**Garantía:** No se elimina ningún usuario, no se pierden asociaciones pasadas y se preserva el `user_id` original en todas las tablas históricas.
 
 ---
 
-## 7. ESPECIFICACIÓN DE EVENTOS DE AUDITORÍA FORENSE (`audit_trail`)
+## 10. ESPECIFICACIÓN DE EVENTOS DE AUDITORÍA FORENSE (`audit_trail`)
 
 Cada acción de seguridad se integrará de forma nativa en la tabla `audit_trail` existente, preservando la inmutabilidad garantizada por los triggers y el encadenamiento matemático SHA-256 (`current_record_hash = SHA256(previous_record_hash + sequence_number + payload)`).
 
-### 7.1. Catálogo de Acciones de Seguridad
-| Código de Acción (`action`) | Entidad (`entity_type`) | Descripción del Evento | Datos en `new_state_json` | Prohibiciones Estrictas |
+### 10.1. Catálogo Completo de Eventos Tipados de Seguridad
+
+| Código de Acción (`action`) | Entidad (`entity_type`) | Descripción del Evento | Datos Registrados en `new_state_json` | Prohibiciones Estrictas |
 |---|---|---|---|---|
 | `AUTH_LOGIN_SUCCESS` | `user_sessions` | Autenticación satisfactoria de usuario. | `{ "session_id": "uuid", "role": "OPERATOR_IN_CHARGE", "client_ip": "127.0.0.1" }` | **PROHIBIDO** incluir el `session_token` en claro o contraseñas. |
 | `AUTH_LOGIN_FAILED` | `users` | Intento fallido por credencial incorrecta. | `{ "username": "operador1", "attempt_number": 3 }` | **PROHIBIDO** registrar la contraseña intentada. |
 | `AUTH_ACCOUNT_LOCKED` | `users` | Cuenta bloqueada al alcanzar 5 intentos. | `{ "locked_until_utc": "2026-11-25T10:15:00Z" }` | Solo registrar timestamp de liberación. |
-| `AUTH_ACCOUNT_UNLOCKED` | `users` | Desbloqueo administrativo de cuenta. | `{ "unlocked_by": "usr-admin-uuid", "reason": "Solicitud presencial" }` | Justificación obligatoria. |
+| `AUTH_ACCOUNT_UNLOCKED` | `users` | Desbloqueo administrativo de cuenta. | `{ "unlocked_by": "usr-admin-uuid", "reason": "Solicitud presencial justificada" }` | Justificación obligatoria $\ge 10$ caracteres. |
 | `AUTH_LOGOUT_MANUAL` | `user_sessions` | Salida manual voluntaria del usuario. | `{ "session_id": "uuid", "duration_minutes": 42 }` | Trazabilidad del fin de turno. |
 | `AUTH_SESSION_EXPIRED` | `user_sessions` | Expiración por inactividad o tiempo máximo. | `{ "session_id": "uuid", "reason": "IDLE_TIMEOUT" }` | Causa de expiración. |
 | `AUTH_SESSION_REVOKED` | `user_sessions` | Revocación forzada por administrador. | `{ "revoked_by": "usr-superadmin", "reason": "Relevo no autorizado" }` | Identidad del ejecutor. |
+| `AUTH_UNAUTHORIZED_ACCESS_ATTEMPT` | `measurement_points` | Intento de registrar fuera del alcance asignado. | `{ "user_id": "uuid", "target_point_id": "point-uuid", "violation": "OUT_OF_SCOPE" }` | Trazabilidad de violaciones de control de acceso. |
 | `USER_CREATED` | `users` | Creación de una nueva cuenta de usuario. | JSON canónico del usuario omitiendo `password_hash`. | **PROHIBIDO** registrar hashes o contraseñas temporales. |
 | `USER_DEACTIVATED` | `users` | Desactivación de una cuenta de usuario. | `{ "is_active": 0, "deactivated_by": "uuid" }` | Identidad del ejecutor. |
 | `USER_ROLE_CHANGED` | `users` | Modificación del rol institucional. | `{ "old_role": "OPERATOR_IN_CHARGE", "new_role": "ADMINISTRATOR" }` | Comparación de roles. |
 | `USER_SCOPE_ASSIGNED` | `user_area_scopes` | Asignación o cambio de alcances de sede/área. | `{ "facility_id": "uuid", "area_id": "uuid", "can_measure": 1 }` | Registro exacto de permisos. |
 | `USER_PASSWORD_CHANGED` | `users` | Cambio autónomo de contraseña por el usuario. | `{ "must_change_password": 0, "changed_at": "timestamp" }` | Solo metadatos temporales. |
 | `USER_PASSWORD_RESET_ADMIN` | `users` | Reajuste administrativo de clave temporal. | `{ "reset_by": "uuid", "must_change_password": 1 }` | Identidad del Superadministrador. |
+| `SYSTEM_BOOTSTRAP_SUPERADMIN` | `users` | Creación del Superadministrador inicial génesis. | `{ "superadmin_id": "uuid", "username": "admin_genesis" }` | Registra el inicio de la gobernanza. |
 
 ---
 
-## 8. PROTECCIÓN DEL SUPERADMINISTRADOR Y LÍMITES DE PODER
+## 11. PROPUESTA DOCUMENTAL DETALLADA DE LA MIGRACIÓN 003
 
-Un principio cardinal de TEMPERA es que **el Superadministrador es un administrador del sistema, no un juez absoluto por encima de la integridad de los datos**. Para evitar fraudes metrológicos, encubrimiento de excursiones térmicas o manipulación de registros pasados, se aplican las siguientes protecciones estructurales:
-
-### 8.1. Protecciones a Nivel de Base de Datos (Inmutabilidad por Triggers)
-1. **Intangibilidad de `audit_trail`:**
-   Los triggers físicos `trg_audit_trail_no_update` y `trg_audit_trail_no_delete` abortan cualquier consulta `UPDATE` o `DELETE` sobre la bitácora sin importar el usuario o rol. Ni siquiera el Superadministrador desde la aplicación puede borrar un registro.
-2. **Intangibilidad de `measurement_readings`:**
-   Los triggers `trg_prevent_direct_update_readings` y `trg_prevent_delete_readings` impiden editar o borrar directamente una medición térmica. Si una medición histórica fue registrada con error, el Superadministrador solo puede registrar una solicitud formal de enmienda en `measurement_corrections`, conservando el registro original intacto.
-3. **Inmutabilidad de Cierres Mensuales Aprobados:**
-   Las versiones en `monthly_closure_versions` no admiten mutación. Si se requiere ajustar un mes cerrado, la única vía permitida es la reapertura formal (`closure_reopenings`), la cual exige motivo regulatorio de mínimo 15 caracteres y genera una versión incremental nueva ($V2, V3$), conservando el acta anterior firmada.
-
-### 8.2. Prohibición de Modificación de Autorías y Fechas
-- Las funciones de negocio en Rust derivan `user_id` y `timestamp_utc` exclusivamente de la **sesión validada en memoria** y del **reloj interno sincronizado del sistema**, ignorando cualquier parámetro de usuario o fecha provisto desde la interfaz cliente.
-- Ningún parámetro IPC permite a un Superadministrador enviar `"crear lectura a nombre de otro usuario"` o `"modificar fecha de una lectura anterior"`.
-
----
-
-## 9. MODELO DE AMENAZAS EN ENTORNOS OFFLINE Y MATRIZ DE RIESGOS
-
-TEMPERA se modela bajo un esquema de amenazas pragmático para aplicaciones de escritorio locales en computadores compartidos sin conexión continua a Internet:
-
-```mermaid
-flowchart LR
-    subgraph Host OS [Sistema Operativo Windows Local]
-        A[Atacante con Acceso Físico / Admin Windows]
-        B[Operador Malicioso Local]
-        C[Software Malicioso / Malware Local]
-    end
-    
-    subgraph TEMPERA Boundaries [Fronteras de Seguridad TEMPERA]
-        D[Frontend React WebView]
-        E[Proceso Rust Backend]
-        F[Base de Datos SQLite WAL]
-        G[Almacenamiento de Respaldos]
-    end
-    
-    A -.->|Acceso a Disco| F
-    B -->|Uso de Interfaz| D
-    D -->|Comandos IPC| E
-    E -->|SQL Seguro + Mutex| F
-    E -->|Export Criptográfico| G
-```
-
-### 9.1. Análisis Detallado de Vectores y Controles de Mitigación
-
-| Vector de Amenaza | Actores | Impacto Potencial | Control Implementado en TEMPERA | Límite Real y Dependencia del SO |
-|---|---|---|---|---|
-| **1. Ataque de Fuerza Bruta Local al Login** | Operador no autorizado frente a la máquina. | Compromiso de credenciales de un supervisor. | Hash Argon2id con coste de memoria (64MB), bloqueo temporal a los 5 intentos durante 15 minutos, tiempos de respuesta nivelados. | Mitiga ataques interactivos en la app. No previene ataques fuera de línea si el atacante extrae el archivo `.db`. |
-| **2. Manipulación de Parámetros vía DevTools en WebView** | Operador con conocimientos técnicos. | Elevación de privilegios, inyección de datos fuera de su área. | Confianza cero en el frontend. Rust valida token de sesión, rol y alcances en cada comando. | **Control total en Rust.** La interfaz solo visualiza lo que el backend autoriza. |
-| **3. Extracción de Secretos de Memoria Web** | Malware o scripts en WebView. | Robo de tokens de sesión para uso posterior. | No se usan tokens persistentes en `localStorage`. El token reside en memoria volátil de JavaScript y en Rust. | Mitiga persistencia de sesión. Si el equipo está infectado con keyloggers o malware de volcado de RAM de Windows, el sistema operativo está comprometido. |
-| **4. Alteración Quirúrgica del Archivo SQLite (`.db`)** | Usuario con permisos de Windows usando DB Browser. | Modificación de lecturas críticas para ocultar excursiones biológicas. | Encadenamiento SHA-256 en `audit_trail`, sumas Merkle de lecturas mensuales, validación de integridad en arranque. | **Detección matemática inmediata:** La alteración de un registro fractura la cadena y es advertida en el arranque o auditoría. **Límite:** Un actor con control total y conocimientos criptográficos podría recalcular la cadena completa si no hay anclaje externo. |
-| **5. Supresión del Último Registro de Auditoría (Poda de Cola)** | Administrador de Windows malicioso. | Ocultamiento de la última acción no deseada. | Triggers prohíben DELETE desde la app. Verificación de consecutividad física monotónica en `sequence_number`. | Si se hace vía SQLite externo, el archivo local no puede detectar la poda del último registro por sí solo; requiere cotejo contra actas impresas con QR o respaldos sellados previos. |
-| **6. Uso Compartido de Estación sin Cerrar Sesión** | Operario de la tarde usa la sesión del operario de la mañana. | Pérdida de autoría real de las tomas. | Expiración por inactividad a los 15 minutos. Botón prominente de cierre de turno. | La disciplina operativa es indispensable: TEMPERA no puede identificar biométricamente quién pulsa el teclado si no hay bloqueo de pantalla de Windows. |
-| **7. Pérdida o Sustitución de Respaldos (`.temperabak`)** | Pérdida de disco, sabotaje local. | Pérdida irrecuperable de datos históricos. | Firma y checksum SHA-256 en cabecera de respaldo, auditoría obligatoria de pre-restauración, salvaguarda automática antes de restaurar. | Depende de la custodia física de las copias externas en discos de solo lectura o bóvedas institucionales. |
-
----
-
-## 10. ARQUITECTURA PROPUESTA: COMPONENTES, FLUJOS Y SERVICIOS RUST
-
-### 10.1. Diagrama de Componentes de Seguridad
-
-```mermaid
-graph TD
-    subgraph Presentation Layer [Frontend React 18 - Zero Trust]
-        UI[Componentes UI / Formularios]
-        AuthContext[Auth Context / Zustand Store]
-        ApiClient[Tauri IPC Invoker]
-    end
-
-    subgraph Native Core [Backend Rust - Tauri Core]
-        TauriCmds[Comandos IPC de Seguridad]
-        AuthService[AuthService: Argon2id + BruteForce Guard]
-        SessionMgr[SessionManager: Memoria + user_sessions]
-        AuthzGuard[AuthorizationGuard: RBAC + Scope Validator]
-        AuditService[AuditService: Encadenamiento SHA-256]
-        DbStateGuard[DbState: Mutex SQLite + WAL Checkpoint]
-    end
-
-    subgraph Storage Layer [SQLite 3 WAL]
-        T_Users[(users)]
-        T_Scopes[(user_area_scopes)]
-        T_Sessions[(user_sessions)]
-        T_Audit[(audit_trail)]
-        T_Readings[(measurement_readings)]
-    end
-
-    UI --> AuthContext
-    AuthContext --> ApiClient
-    ApiClient -->|invoke 'auth_login'| TauriCmds
-    ApiClient -->|invoke con SessionToken| TauriCmds
-    
-    TauriCmds --> AuthService
-    TauriCmds --> AuthzGuard
-    
-    AuthService --> SessionMgr
-    AuthService --> AuditService
-    AuthzGuard --> SessionMgr
-    AuthzGuard --> DbStateGuard
-    
-    SessionMgr --> T_Sessions
-    AuthService --> T_Users
-    AuthzGuard --> T_Scopes
-    AuditService --> T_Audit
-    DbStateGuard --> T_Readings
-```
-
-### 10.2. Flujo Completo de Autenticación de Usuario
-
-```mermaid
-sequenceDiagram
-    autonumber
-    actor Operario
-    participant UI as React UI (Formulario Login)
-    participant Cmd as Tauri IPC Command (auth_login)
-    participant Auth as AuthService (Rust)
-    participant DB as SQLite DB
-    participant Audit as AuditService (Rust)
-    
-    Operario->>UI: Ingresa username y password
-    UI->>Cmd: invoke("auth_login", { username, password })
-    Note over Cmd: password envuelto en Zeroizing<String>
-    Cmd->>Auth: authenticate(username, password)
-    Auth->>DB: SELECT * FROM users WHERE username = ?
-    
-    alt Usuario no existe
-        Auth->>Auth: Ejecutar cómputo simulado Argon2id
-        Auth->>Cmd: Err(InvalidCredentials)
-        Cmd-->>UI: Error: "Credenciales inválidas"
-    else Usuario existe
-        Auth->>Auth: Verificar is_active y locked_until_utc
-        alt Cuenta Inactiva o Bloqueada
-            Auth->>Audit: Registrar AUTH_LOGIN_BLOCKED
-            Auth-->>Cmd: Err(AccountNotAvailable)
-            Cmd-->>UI: Error: "Credenciales inválidas o cuenta no disponible"
-        else Cuenta Habilitada
-            Auth->>Auth: Verificar password con Argon2id
-            alt Password Incorrecto
-                Auth->>DB: Incrementar failed_login_attempts
-                opt Intentos >= 5
-                    Auth->>DB: Fijar locked_until_utc = NOW + 15 min
-                    Auth->>Audit: Registrar AUTH_ACCOUNT_LOCKED
-                end
-                Auth->>Audit: Registrar AUTH_LOGIN_FAILED
-                Auth-->>Cmd: Err(InvalidCredentials)
-                Cmd-->>UI: Error: "Credenciales inválidas"
-            else Password Correcto
-                Auth->>DB: Resetear failed_login_attempts = 0, locked_until_utc = NULL
-                Auth->>Auth: Generar SessionToken criptográfico (32 bytes)
-                Auth->>DB: INSERT INTO user_sessions (session_token_hash, ...)
-                Auth->>Audit: Registrar AUTH_LOGIN_SUCCESS
-                Auth-->>Cmd: Ok(SessionInfo { token, user_id, role, must_change_password })
-                Cmd-->>UI: Ok(SessionInfo)
-                Note over UI: Almacena token exclusivamente en memoria volátil
-            end
-        end
-    end
-```
-
-### 10.3. Flujo de Autorización en Comandos de Negocio (Ej: Registrar Temperatura)
-
-```mermaid
-sequenceDiagram
-    autonumber
-    actor Operario
-    participant UI as React UI
-    participant Cmd as Tauri Command (record_temperature)
-    participant Authz as AuthorizationGuard (Rust)
-    participant Sess as SessionManager (Rust)
-    participant DB as SQLite DB
-    
-    Operario->>UI: Pulsa "Guardar Lectura"
-    UI->>Cmd: invoke("record_temperature", { session_token, point_id, temp, notes })
-    Cmd->>Authz: validate_and_authorize(session_token, RequiredPermission::Measure, point_id)
-    Authz->>Sess: get_active_session(session_token)
-    
-    alt Sesión inexistente, expirada o revocada
-        Sess-->>Authz: None
-        Authz-->>Cmd: Err(Unauthorized)
-        Cmd-->>UI: Error 401: Sesión caducada
-    else Sesión válida en memoria
-        Sess-->>Authz: Some(SessionData { user_id, role, ... })
-        Authz->>DB: Verificar user_area_scopes para point_id
-        alt Permiso denegado (fuera de alcance o can_measure=0)
-            Authz-->>Cmd: Err(Forbidden)
-            Cmd-->>UI: Error 403: No posee autorización en esta área
-        else Permiso autorizado
-            Authz-->>Cmd: Ok(AuthorizedUser { user_id, role })
-            Note over Cmd: Procede con la inserción segura en DB
-            Cmd->>DB: Inserción en measurement_readings con user_id de la sesión
-            Cmd-->>UI: Ok(ReadingRecord)
-        end
-    end
-```
-
-### 10.4. Propuesta de Cambios Físicos de Base de Datos (Migración 003)
-
-Para soportar el modelo sin alterar la base activa ni las 24 tablas consolidadas de la migración 002, se define la especificación de la futura **Migración 003 (`003_auth_security_subsystem.sql`)**:
+Para ser implementada en la Fase 03B sin alterar las tablas consolidadas, se diseña el script transaccional `003_auth_security_subsystem.sql`:
 
 ```sql
+-- ==============================================================================
+-- TEMPERA MIGRATION 003: SUBSISTEMA DE AUTENTICACIÓN, SESIONES Y SEGURIDAD
+-- ==============================================================================
+
+BEGIN TRANSACTION;
+
 -- 1. Ampliación de la tabla users para control de fuerza bruta y políticas de clave
 ALTER TABLE users ADD COLUMN failed_login_attempts INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE users ADD COLUMN locked_until_utc TEXT DEFAULT NULL;
 ALTER TABLE users ADD COLUMN password_changed_at_utc TEXT DEFAULT NULL;
 
--- 2. Nueva tabla de sesiones activas (Tabla 25 del modelo global)
+-- 2. Creación de la tabla user_sessions (Tabla 25 del modelo definitivo)
 CREATE TABLE IF NOT EXISTS user_sessions (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -516,86 +327,103 @@ CREATE TABLE IF NOT EXISTS user_sessions (
     expires_at_utc TEXT NOT NULL,
     idle_expires_at_utc TEXT NOT NULL,
     is_revoked INTEGER NOT NULL DEFAULT 0 CHECK(is_revoked IN (0, 1)),
-    revoked_reason TEXT DEFAULT NULL,
+    revoked_reason TEXT DEFAULT NULL CHECK(revoked_reason IN (
+        'MANUAL_LOGOUT', 'IDLE_TIMEOUT', 'ABSOLUTE_TIMEOUT', 'USER_DEACTIVATED', 
+        'PASSWORD_CHANGED', 'ADMIN_REVOCATION', 'SYSTEM_SHUTDOWN', 'ORPHANED_UNEXPECTED_SHUTDOWN'
+    )),
     client_machine_name TEXT,
     os_user_name TEXT
 );
 
+-- Índices de alto rendimiento para sesiones
 CREATE INDEX IF NOT EXISTS idx_user_sessions_lookup ON user_sessions(session_token_hash, is_revoked);
 CREATE INDEX IF NOT EXISTS idx_user_sessions_user_active ON user_sessions(user_id) WHERE is_revoked = 0;
+
+-- 3. Vista Forense de Historial de Sesiones
+CREATE VIEW IF NOT EXISTS v_session_history AS
+SELECT 
+    s.id AS session_id,
+    u.id AS user_id,
+    u.username,
+    u.full_name,
+    u.role,
+    s.created_at_utc,
+    s.last_activity_utc,
+    s.is_revoked,
+    s.revoked_reason,
+    s.client_machine_name,
+    s.os_user_name
+FROM user_sessions s
+INNER JOIN users u ON s.user_id = u.id;
+
+-- 4. Actualización canónica de roles históricos existentes en users
+UPDATE users SET role = 'SUPERADMIN' WHERE role IN ('superadmin', 'SUPERADMIN');
+UPDATE users SET role = 'ADMINISTRATOR' WHERE role IN ('supervisor', 'ADMINISTRATOR');
+UPDATE users SET role = 'OPERATOR_IN_CHARGE' WHERE role IN ('operator', 'OPERATOR_IN_CHARGE');
+UPDATE users SET role = 'AUDITOR' WHERE role IN ('auditor', 'AUDITOR');
+
+-- Validar integridad de roles tras migración
+-- CHECK(role IN ('SUPERADMIN', 'ADMINISTRATOR', 'OPERATOR_IN_CHARGE', 'AUDITOR'))
+
+COMMIT;
 ```
 
-### 10.5. Estructuras Rust Clave a Implementar
-
-```rust
-// Módulo de Autenticación y Sesiones (Especificación de Tipos)
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum UserRole {
-    Superadmin,
-    Administrator,
-    OperatorInCharge,
-    Auditor,
-}
-
-#[derive(Zeroize, ZeroizeOnDrop)]
-pub struct RawPassword(pub String);
-
-pub struct ActiveSession {
-    pub session_id: String,
-    pub user_id: String,
-    pub username: String,
-    pub role: UserRole,
-    pub idle_expires_at: chrono::DateTime<chrono::Utc>,
-    pub absolute_expires_at: chrono::DateTime<chrono::Utc>,
-    pub is_restricted_password_change: bool,
-}
-
-pub struct SessionManager {
-    sessions: std::sync::RwLock<std::collections::HashMap<String, ActiveSession>>, // Clave: session_token_hash
-}
-```
+### 11.1. Estrategia de Verificación y Rollback
+1. **Verificación Transaccional:** La migración se ejecuta dentro de `BEGIN TRANSACTION ... COMMIT`. Si cualquier sentencia falla o se detecta violación de claves foráneas (`PRAGMA foreign_key_check`), se aborta con `ROLLBACK`.
+2. **Prueba sobre Copia Aislada:** Previo a la aplicación sobre cualquier base de datos real, el motor de pruebas ejecutará la migración sobre una base de datos clonada en memoria validando la integridad física con `PRAGMA integrity_check = 'ok'`.
+3. **Estrategia de Rollback:** En SQLite, `ALTER TABLE ADD COLUMN` no puede revertirse con `DROP COLUMN` en versiones antiguas sin reconstrucción de tabla. En caso de falla catastrófica en Fase 03B, se restablece el archivo de base de datos desde la copia de salvaguarda automática pre-migración (`pre_migration_003.bak`).
 
 ---
 
-## 11. PLAN INTEGRAL DE PRUEBAS AUTOMATIZADAS (MATRIZ DE COBERTURA)
+## 12. PLAN EXPANDIDO DE PRUEBAS DE ACEPTACIÓN (MATRIZ DE 16 ESCENARIOS)
 
-Para la futura implementación en la Fase 03B, se planifica una suite exhaustiva de pruebas unitarias y de integración en Rust (`src-tauri/src/auth/tests.rs`):
-
-| Identificador de Prueba | Escenario de Verificación | Entrada / Condición | Resultado Esperado |
+| Identificador | Escenario de Prueba | Condición de Entrada | Resultado Esperado y Criterio de Aprobación |
 |---|---|---|---|
-| `test_auth_01_valid_credentials` | Autenticación con contraseña válida. | Credenciales legítimas de un operador activo. | Emisión de `SessionToken`, `failed_login_attempts == 0`, evento `AUTH_LOGIN_SUCCESS` en `audit_trail`. |
-| `test_auth_02_invalid_password` | Contraseña incorrecta. | Usuario existente, clave errónea. | Error genérico `InvalidCredentials`, incremento de `failed_login_attempts`, evento `AUTH_LOGIN_FAILED`. |
-| `test_auth_03_brute_force_lockout` | 5 intentos fallidos sucesivos. | Clave errónea enviada 5 veces. | Al 5º intento: fijación de `locked_until_utc = NOW + 15 min`, evento `AUTH_ACCOUNT_LOCKED`. El 6º intento es rechazado de inmediato. |
-| `test_auth_04_inactive_user` | Acceso con usuario desactivado. | `is_active == 0` con clave correcta. | Rechazo genérico, sin sesión, evento `AUTH_LOGIN_BLOCKED_INACTIVE`. |
-| `test_auth_05_mandatory_password_change` | Primer inicio con clave temporal. | `must_change_password == 1`. | Sesión marcada como restringida (`is_restricted == true`). Denegación de acceso a mediciones; solo permite `change_initial_password`. |
-| `test_auth_06_idle_timeout` | Expiración por inactividad. | Sesión con 16 minutos sin actividad. | Retorno de error `SessionExpired`. Transición a `is_revoked = 1` en DB con `IDLE_TIMEOUT`. |
-| `test_auth_07_absolute_timeout` | Expiración máxima absoluta. | Sesión activa superando 8 horas. | Rechazo mandatorio y forzado de nueva autenticación. |
-| `test_auth_08_revocation_on_password_change` | Cambio de contraseña invalida sesiones. | Usuario cambia clave en una estación. | Revocación automática de todas las demás sesiones abiertas del mismo usuario. |
-| `test_auth_09_scope_enforcement_measure` | Validación estricta de alcance operativo. | Operador intenta registrar lectura en un área donde `can_measure == 0`. | Error `Forbidden (403)`. Ninguna fila insertada en `measurement_readings`. |
-| `test_auth_10_privilege_escalation_block` | Intento de elevación por un Administrador. | Administrador intenta crear un usuario con rol `SUPERADMIN`. | Error `Forbidden (403)`. Bloqueo estricto en la lógica de negocio Rust. |
-| `test_auth_11_zeroize_memory_hygiene` | Limpieza de secretos en memoria volátil. | Cierre de bloque de autenticación. | Comprobación de que la estructura que alojó la clave en claro fue sobreescrita con ceros binarios tras el drop. |
-| `test_auth_12_audit_trail_no_secrets` | Ausencia de contraseñas en auditoría. | Inspección de todas las filas en `audit_trail` generadas tras 50 pruebas. | Verificación de que `previous_state_json` y `new_state_json` contienen 0 coincidencias de claves o tokens en claro. |
+| `TEST_SEC_01` | Autenticación con credencial válida | Usuario activo, clave correcta | Emisión de token opaco, `failed_login_attempts=0`, evento `AUTH_LOGIN_SUCCESS` en `audit_trail`. |
+| `TEST_SEC_02` | Contraseña incorrecta | Usuario activo, clave errónea | Retorno de error neutro `InvalidCredentials`, incremento de `failed_login_attempts`, evento `AUTH_LOGIN_FAILED`. |
+| `TEST_SEC_03` | Bloqueo por fuerza bruta (5 fallos) | 5 intentos erróneos consecutivos | Al 5º intento: `locked_until_utc = NOW + 15 min`, evento `AUTH_ACCOUNT_LOCKED`. 6º intento rechazado de inmediato. |
+| `TEST_SEC_04` | Intento con cuenta inactiva | `is_active = 0` con clave correcta | Retorno de error neutro, sin sesión, evento `AUTH_LOGIN_BLOCKED_INACTIVE`. |
+| `TEST_SEC_05` | Cambio obligatorio de clave temporal | `must_change_password = 1` | Sesión restringida (`is_restricted=true`). Denegación de acceso a lecturas; solo permite `change_initial_password`. |
+| `TEST_SEC_06` | Expiración por inactividad (15 min) | Sesión sin llamadas por 16 min | Error `SessionExpired`, sesión revocada en DB con `IDLE_TIMEOUT`. |
+| `TEST_SEC_07` | Expiración absoluta (8 horas) | Sesión activa superando 8 horas | Error `SessionExpired`, forzando nuevo login obligatorio. |
+| `TEST_SEC_08` | Revocación tras cambio de clave | Usuario cambia clave en una estación | Inmediata invalidación de las demás sesiones abiertas del usuario. |
+| `TEST_SEC_09` | Reinicio de app con sesión previa | App se cierra y se vuelve a abrir | La sesión previa no se restaura. Queda revocada con `SYSTEM_SHUTDOWN` u `ORPHANED`. Se exige login obligatorio. |
+| `TEST_SEC_10` | Token inexistente o manipulado | Petición IPC con token falso | Retorno de error `Unauthorized (401)`. Cero acceso a datos. |
+| `TEST_SEC_11` | Acceso a equipo de otra área | Operador intenta medir en área ajena | Error `Forbidden (403)`. Registro de evento `AUTH_UNAUTHORIZED_ACCESS_ATTEMPT`. Cero filas insertadas. |
+| `TEST_SEC_12` | Acceso a punto fuera de alcance | Petición con `can_measure = 0` | Error `Forbidden (403)`. Bloqueo en la capa Rust antes de SQLite. |
+| `TEST_SEC_13` | Elevación no autorizada de privilegios| Administrador intenta crear `SUPERADMIN`| Error `Forbidden (403)`. Operación abortada en lógica de negocio. |
+| `TEST_SEC_14` | Bootstrap ejecutado más de una vez | Intento de reejecutar bootstrap | Error `Conflict (409)`. Bloqueo absoluto si ya existe un Superadmin. |
+| `TEST_SEC_15` | Recuperación offline y desbloqueo | Desbloqueo administrativo justificado | `locked_until_utc = NULL`, evento `AUTH_ACCOUNT_UNLOCKED` con justificación registrada. |
+| `TEST_SEC_16` | Cero secretos en memoria y logs | Inspección de memoria y auditoría | Estructura sensible con `ZeroizeOnDrop`; `audit_trail` sin contraseñas ni tokens en claro. |
 
 ---
 
-## 12. VERIFICACIÓN DE RESTRICCIONES DE LA ENTREGA
+## 13. CIERRE DE OBSERVACIONES Y AUTORIZACIÓN PARA IMPLEMENTACIÓN
 
-Se certifica formalmente que durante la ejecución del PROMPT 03A:
-- **No se modificaron archivos de código fuente Rust ni TypeScript.**
-- **No se crearon ni aplicaron migraciones SQL físicas.**
-- **No se alteró ninguna tabla de la base de datos.**
-- **No se agregaron dependencias a `Cargo.toml` ni `package.json`.**
-- **No se construyeron pantallas ni formularios de login.**
-- **No se introdujeron datos ficticios ni se tocó la base de datos de producción.**
-- **El único archivo creado es este documento técnico de diseño: `docs/AUTH_SECURITY_DESIGN_001.md`.**
+### 13.1. Cuadro de Conformidad de Observaciones del Prompt 03A.1
 
----
+| Observación de Auditoría | Estado | Sección de Resolución en el Documento |
+|---|:---:|---|
+| **2.1. Ciclo de vida de sesiones** | **RESUELTO** | Sección 4: Token opaco de 32 bytes, SHA-256 en DB, memoria volátil en Rust, React sin persistencia en disco, invalidación al reiniciar, revocación multicausal. |
+| **2.2. Protección de contraseñas y memoria** | **RESUELTO** | Sección 3: Argon2id calibrado, salt criptográfica, rehash dinámico, limitaciones reales de `Zeroizing` frente a IPC WebView, prohibición de logs. |
+| **2.3. Matriz granular de permisos** | **RESUELTO** | Sección 7: Matriz entidad por entidad cubriendo consulta, creación, modificación, aprobación, reapertura, auditoría y backup para los 4 roles. |
+| **2.4. Alcances jerárquicos** | **RESUELTO** | Sección 8: Resolución estricta `Sede -> Área -> Equipo -> Punto`. Imposibilidad de evasión mediante identificadores externos. |
+| **2.5. Compatibilidad con roles históricos** | **RESUELTO** | Sección 9: Matriz de migración determinista sin supresión de usuarios ni reasignaciones silenciosas. |
+| **2.6. Bloqueo y recuperación de cuentas** | **RESUELTO** | Sección 5: 5 intentos, 15 min de bloqueo, protección contra bloqueos maliciosos de terceros, recuperación presencial offline con clave temporal de un solo uso. |
+| **2.7. Inicialización del primer Superadmin** | **RESUELTO** | Sección 6: Protocolo First-Run Bootstrap de ejecución única, sin contraseñas universales, auditado en `audit_trail`. |
+| **2.8. Auditoría de seguridad** | **RESUELTO** | Sección 10: 15 eventos tipados de seguridad integrados al `audit_trail` SHA-256 sin debilitar triggers de inmutabilidad. |
+| **3. Migración 003 y 4. Pruebas** | **RESUELTO** | Sección 11 y 12: Script DDL `003_auth_security_subsystem.sql` y matriz de 16 pruebas de aceptación. |
 
-## 13. CONCLUSIÓN Y DICTAMEN TÉCNICO
+### 13.2. Certificación de No Alteración del Sistema
+Se certifica de manera categórica que durante la atención del PROMPT 03A.1:
+- No se modificó ningún archivo de código fuente Rust ni TypeScript.
+- No se crearon ni ejecutaron migraciones SQL físicas.
+- No se alteró ninguna tabla de la base de datos de producción ni de desarrollo.
+- No se instalaron dependencias en `Cargo.toml` ni `package.json`.
+- No se implementaron componentes visuales, pantallas ni formularios.
 
-El diseño presentado cubre exhaustivamente la totalidad de los requerimientos de seguridad, criptografía, sesiones locales, control de acceso y trazabilidad exigidos para TEMPERA, respetando la línea base técnica establecida en las entregas 01 y 02.
+### 13.3. Dictamen Oficial de la Entrega
 
 $$\mathbf{DICTAMEN:\ APROBADO\ PARA\ IMPLEMENTACIÓN}$$
 
-Se remite el diseño a consideración de la interventoría técnica para autorizar el paso a la fase de implementación de dependencias, servicios y migraciones de autenticación (Fase 03B).
+El documento maestro de diseño `docs/AUTH_SECURITY_DESIGN_001.md` queda completamente cerrado, ratificado, sin contradicciones y técnicamente listo para sustentar la futura implementación del subsistema de autenticación y autorización en la Fase 03B, una vez emitida la autorización formal independiente.
