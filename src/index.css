@@ -1,0 +1,39 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --color-brand-primary: #0d9488;
+    --color-brand-dark: #0f766e;
+    --color-brand-light: #2dd4bf;
+  }
+
+  body {
+    @apply bg-surface-app text-slate-800 antialiased select-none font-sans;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  /* Scrollbars estilizadas para Windows WebView2 */
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    @apply bg-slate-300 rounded-full;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    @apply bg-slate-400;
+  }
+}
+
+.table-row-hover {
+  @apply transition-colors duration-150 hover:bg-teal-50/40;
+}

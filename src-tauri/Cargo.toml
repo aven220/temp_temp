@@ -1,0 +1,32 @@
+[package]
+name = "tempera"
+version = "0.1.0"
+description = "TEMPERA - Sistema de Control de Temperaturas"
+authors = ["TEMPERA Architect Team"]
+edition = "2021"
+
+[lib]
+name = "tempera_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.0", features = [] }
+
+[dependencies]
+tauri = { version = "2.1", features = [] }
+tauri-plugin-shell = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+rusqlite = { version = "0.32", features = ["bundled", "backup", "chrono"] }
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "2.0"
+uuid = { version = "1.11", features = ["v4", "serde"] }
+sha2 = "0.10"
+log = "0.4"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "z"
+strip = true
