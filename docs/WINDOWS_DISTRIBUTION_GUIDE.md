@@ -1,121 +1,129 @@
-# Guía de Distribución, Compilación y Auditoría para Windows
+# Guía Definitiva de Distribución, Instalación y Persistencia en Windows
 ## TEMPERA — Sistema de Control de Temperaturas
 
-Esta guía documenta técnicamente la arquitectura de empaquetado, persistencia, ciclo de vida y distribución del instalador `.exe` de **TEMPERA** para sistemas operativos **Microsoft Windows 10 y Windows 11 (64 bits)**.
+---
+
+### 1. Requisitos Mínimos del Sistema (Windows)
+
+- **Sistema Operativo:** Microsoft Windows 10 (versión 1809 o superior, 64 bits) o Microsoft Windows 11 (todas las versiones de 64 bits).
+- **Arquitectura de Procesador:** x86_64 (Intel o AMD de 64 bits).
+- **Memoria RAM:** Mínimo 2 GB (Recomendado: 4 GB o superior).
+- **Espacio en Disco:**
+  - Archivos de aplicación: ~30 MB en disco tras instalación.
+  - Base de datos y respaldos locales: 50 MB a 500 MB (dependiendo del volumen histórico de registros y respaldos).
+- **Privilegios de Usuario:** **Usuario Estándar** (No requiere elevación ni contraseña de Administrador para su instalación gracias al modo `currentUser`).
+- **Componente WebView2:** Microsoft Edge WebView2 Runtime (Preinstalado de fábrica en Windows 11 y Windows 10 actualizado).
 
 ---
 
-### 1. Auditoría de Configuración NSIS y Modo de Instalación
+### 2. Configuración NSIS y Modo de Instalación
 
-El instalador de TEMPERA es generado mediante **NSIS (Nullsoft Scriptable Install System)** integrado en Tauri 2:
+El instalador ejecutable `.exe` utiliza **NSIS (Nullsoft Scriptable Install System)** configurado de la siguiente manera:
 
-- **Modo de Instalación Seleccionado:** `"installMode": "currentUser"`
-  - *Justificación Técnica:* El modo previo (`"both"`) requería obligatoriamente elevación de privilegios de Administrador UAC al iniciar el instalador, impidiendo la instalación a operadores o técnicos en computadores corporativos bloqueados. El modo `"currentUser"` permite que TEMPERA se instale directamente en el perfil del usuario (`%LOCALAPPDATA%\Programs\TEMPERA`) **sin solicitar contraseña de Administrador**, creando accesos directos en el Escritorio y Menú Inicio del usuario.
-- **Idioma del Instalador:** Español (`"languages": ["Spanish"]`), con selector de idioma desactivado (`"displayLanguageSelector": false`) para una experiencia de instalación fluida y directa.
-- **Accesos Directos:** Acceso directo en el Escritorio y en el Menú Inicio vinculados al icono corporativo `icons/icon.ico`.
-
----
-
-### 2. Análisis Técnico de WebView2 y Funcionamiento Offline
-
-TEMPERA utiliza el control nativo **Microsoft Edge WebView2** para renderizar su interfaz de usuario sin embeber un navegador web completo ni dependencias externas de NodeJS en tiempo de ejecución.
-
-| Modalidad de WebView2 | Tamaño del Instalador | Requiere Internet al Instalar | Comportamiento en Windows 10 / 11 |
-| :--- | :--- | :--- | :--- |
-| **A. `downloadBootstrapper`** | ~8 MB a 10 MB | **Sí**, si WebView2 no existe | Si la máquina no tiene WebView2 y está sin internet, **la instalación falla**. |
-| **B. `embedBootstrapper` (Configurado)** | ~10 MB a 12 MB | **Sí**, si WebView2 no existe | Embebe el ejecutable del bootstrapper de Microsoft. Si WebView2 ya existe, no descarga nada. Si no existe, descarga el runtime en caliente. |
-| **C. `fixedVersion` (Runtime Embebido)** | ~160 MB a 200 MB | **No** (100% Offline Garantizado) | Incluye todos los binarios de Chromium/Edge dentro del instalador. Funciona en máquinas totalmente aisladas (air-gapped). |
-
-#### Diagnóstico del Parque Informático Real:
-- En **Windows 11** y en **Windows 10 (versión 21H1 o superior con actualizaciones de Edge posteriores a 2021)**, el **WebView2 Evergreen Runtime ya viene preinstalado de fábrica a nivel de sistema operativo** (`C:\Program Files (x86)\Microsoft\EdgeWebView\Application\...`). Por lo tanto, en prácticamente cualquier PC moderno, TEMPERA se instala y ejecuta de forma 100% offline sin descargar componentes adicionales.
-- Para estaciones de trabajo legacy con Windows 10 desactualizadas y sin conexión a Internet, se debe suministrar en un medio extraíble (USB) el instalador independiente oficial de Microsoft: `MicrosoftEdgeWebView2RuntimeInstallerX64.exe` (Evergreen Standalone Installer).
+- **Modo de Instalación (`installMode: "currentUser"`):**
+  - Instala la aplicación en el espacio del usuario actual:
+    ```text
+    %LOCALAPPDATA%\Programs\TEMPERA\
+    (C:\Users\<Usuario>\AppData\Local\Programs\TEMPERA\)
+    ```
+  - **Cero solicitudes de UAC:** Al no requerir permisos de máquina global (`perMachine`), no salta la ventana de control de cuentas de usuario pidiendo contraseña de administrador. Cualquier operador o técnico puede instalar TEMPERA en su estación de trabajo.
+- **Accesos Directos Generados Automáticamente:**
+  - **Menú Inicio:** `%APPDATA%\Microsoft\Windows\Start Menu\Programs\TEMPERA\TEMPERA.lnk`
+  - **Escritorio:** `%USERPROFILE%\Desktop\TEMPERA.lnk`
+- **Desinstalador Registrado:**
+  - Registrado en la ruta oficial de Windows: `Configuración > Aplicaciones > Aplicaciones instaladas` o `Panel de control > Programas y características`.
+  - Archivo desinstalador: `%LOCALAPPDATA%\Programs\TEMPERA\Uninstall TEMPERA.exe`.
 
 ---
 
-### 3. Realidad de Windows Defender SmartScreen y Firma Digital
+### 3. Estrategia de WebView2: Instalación Con y Sin Internet
 
-> [!CAUTION]
-> Es un error técnico asumir que una firma digital elimina instantáneamente las advertencias de SmartScreen.
+> [!IMPORTANT]
+> Aclaración técnica rigurosa: `embedBootstrapper` NO es una instalación 100% autónoma si el equipo carece de WebView2 y está sin Internet.
 
-1. **Estado Actual (Sin Firma Digital):**
-   - El ejecutable no cuenta con un certificado de firma de código digital de pago.
-   - En Windows 10 y 11, **Microsoft Defender SmartScreen desplegará la advertencia azul:** *"Windows protegió su PC — Editor desconocido"*.
-   - **Procedimiento de ejecución:** El usuario debe pulsar en *"Más información"* y luego en *"Ejecutar de todas formas"*.
-2. **Impacto Real de Adquirir un Certificado (OV / EV):**
-   - La adquisición de un certificado de firma de código comercial (OV o EV de DigiCert, Sectigo o GlobalSign) **NO garantiza que SmartScreen deje de mostrar la advertencia de inmediato**.
-   - SmartScreen funciona con un **algoritmo de reputación acumulativa**: un ejecutable nuevo firmado con un certificado nuevo seguirá mostrando advertencias preventivas hasta que acumule suficiente volumen de descargas y ejecuciones en el ecosistema Windows sin reportes de malware.
-3. **Procedimiento para Incorporar Firma Digital en el Futuro:**
-   - Una vez adquirido el certificado, se configura en `src-tauri/tauri.conf.json`:
-     ```json
-     "windows": {
-       "certificateThumbprint": "<HUELLA_DIGITAL_SHA1>",
-       "digestAlgorithm": "sha256",
-       "timestampUrl": "http://timestamp.digicert.com"
-     }
-     ```
-   - O bien, mediante la herramienta estándar del Windows SDK:
-     ```cmd
-     signtool sign /tr http://timestamp.digicert.com /td sha256 /fd sha256 /a /sha1 <HUELLA> TEMPERA_0.1.0_x64-setup.exe
-     ```
+El asistente de instalación de Microsoft (Bootstrapper), incluso si se embebe dentro del instalador, es únicamente un cargador que intenta conectarse a los servidores de Microsoft para descargar los archivos de WebView2.
+
+Por esta razón, se establecen dos escenarios operativos:
+
+#### Escenario 1: Equipos con Windows 10/11 Estándar (Instalación Habitual)
+- En Windows 11 y en Windows 10 con actualizaciones regulares (versión 21H1 en adelante), el **WebView2 Evergreen Runtime ya viene instalado como componente nativo del sistema operativo** en `C:\Program Files (x86)\Microsoft\EdgeWebView\Application`.
+- En este escenario, TEMPERA se instala y ejecuta **completamente offline sin necesidad de descargar nada**, utilizando el runtime preexistente de Windows.
+
+#### Escenario 2: Equipos Sin Internet y Sin WebView2 Preinstalado (Entornos Air-Gapped / Aislados)
+- Si una computadora antigua con Windows 10 no tiene WebView2 y está completamente desconectada de Internet, el bootstrapper no podrá descargar los componentes.
+- **Procedimiento de Despliegue Autónomo:**
+  1. En un equipo con conexión a red, descargar el instalador oficial independiente de Microsoft:
+     **Microsoft Edge WebView2 Evergreen Standalone Installer (x64)** (~140 MB).
+     URL oficial de Microsoft: `https://developer.microsoft.com/en-us/microsoft-edge/webview2/` (sección *Standalone Installer x64*).
+  2. Copiar el instalador `MicrosoftEdgeWebView2RuntimeInstallerX64.exe` y el instalador `TEMPERA_0.1.0_x64-setup.exe` en una memoria USB.
+  3. En la máquina sin conexión, ejecutar primero `MicrosoftEdgeWebView2RuntimeInstallerX64.exe` (se instala en modo silencioso o asistido).
+  4. Ejecutar seguidamente `TEMPERA_0.1.0_x64-setup.exe`.
+  5. TEMPERA detectará el WebView2 recién aprovisionado y arrancará de forma inmediata sin solicitar conexión a Internet.
 
 ---
 
-### 4. Persistencia de Datos, Actualizaciones y Desinstalación
+### 4. Persistencia Real de Datos, Respaldos y Migraciones
 
-- **Directorio de Datos del Usuario (SQLite):**
+La aplicación separa tajantemente el código ejecutable de los datos persistentes del usuario mediante las APIs nativas de directorios de Tauri (`app.path().app_data_dir()`), evitando cualquier ruta fija o dependiente de la máquina de desarrollo.
+
+- **Ruta Real de la Base de Datos SQLite:**
   ```text
   %APPDATA%\com.tempera.control\tempera\tempera_data.db
   (C:\Users\<Usuario>\AppData\Roaming\com.tempera.control\tempera\tempera_data.db)
   ```
-- **Directorio de Copias de Seguridad:**
+- **Ruta Real de las Copias de Seguridad:**
   ```text
   %APPDATA%\com.tempera.control\tempera\backups\
-  ```
-- **Directorio de Instalación de Binarios:**
-  ```text
-  %LOCALAPPDATA%\Programs\TEMPERA\
+  (C:\Users\<Usuario>\AppData\Roaming\com.tempera.control\tempera\backups\)
   ```
 
-#### Comportamiento Garantizado:
-- **Actualizaciones:** Al ejecutar un instalador de una versión más reciente, NSIS reemplaza los archivos de `%LOCALAPPDATA%\Programs\TEMPERA\`. Al arrancar, el ejecutor de migraciones (`migrations.rs`) lee la tabla `schema_migrations` en la base de datos persistente y aplica solo los cambios pendientes de forma transaccional, **sin sobrescribir ningún registro previo**.
-- **Desinstalación:** La rutina de desinstalación de NSIS remueve exclusivamente la carpeta del programa y sus accesos directos, dejando intacta la carpeta de datos `%APPDATA%\com.tempera.control`. De esta manera, una desinstalación accidental o de mantenimiento no destruye los registros históricos de temperatura.
+#### Comportamiento Auditado ante Operaciones del Ciclo de Vida:
+1. **Actualización de Software:**
+   Al instalar una versión superior (ej. `0.1.1` sobre `0.1.0`), el instalador NSIS sobreescribe los archivos ejecutables en `%LOCALAPPDATA%\Programs\TEMPERA\`. El directorio de datos en `%APPDATA%\com.tempera.control` **permanece intocado**. Al abrir la nueva versión, el módulo `migrations.rs` ejecuta las migraciones incrementales pendientes de forma atómica dentro de una transacción SQLite (`tx.commit()`), preservando todos los registros históricos.
+2. **Desinstalación del Software:**
+   El desinstalador de NSIS remueve exclusivamente los archivos creados durante la instalación en `%LOCALAPPDATA%\Programs\TEMPERA` y los accesos directos. **El desinstalador NO elimina el directorio `%APPDATA%\com.tempera.control`**. La base de datos histórica y sus respaldos se conservan para auditorías sanitarias o reinstalaciones futuras.
+3. **Cierre Controlado y Protección contra Corrupción (WAL Checkpoint):**
+   Al seleccionar *"Cerrar aplicación"* desde la bandeja del sistema, la aplicación:
+   - Activa el flag atómico `is_closing = true`, rechazando de inmediato cualquier nueva operación de escritura.
+   - Adquiere el mutex de la conexión, esperando que finalice cualquier transacción activa.
+   - Ejecuta `PRAGMA wal_checkpoint(TRUNCATE)` y verifica que `busy == 0`.
+   - Vuelca todas las páginas de memoria y trunca el archivo `-wal` a cero bytes antes de invocar `app.exit(0)`.
+   - Esto evita archivos WAL huérfanos o bases de datos corruptas por apagado repentino.
 
 ---
 
-### 5. Ciclo de Vida en el Escritorio y Bandeja del Sistema
+### 5. Advertencias de Microsoft Defender SmartScreen
 
-- **Minimización a la Bandeja (System Tray):**
-  Al pulsar la `X` de la ventana principal, el evento `CloseRequested` oculta la ventana (`window.hide()`) para no interrumpir la sesión del usuario.
-- **Cierre Limpio y Checkpoint de SQLite:**
-  Al hacer clic derecho sobre el icono de la bandeja y seleccionar *"Cerrar aplicación"*, TEMPERA ejecuta un checkpoint del WAL de SQLite (`PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;`) antes de invocar `app.exit(0)`, garantizando que no queden transacciones pendientes en disco.
-- **Aclaración sobre Supervisión:**
-  > [!NOTE]
-  > En esta fase de preparación de la distribución, la bandeja mantiene la aplicación en memoria y permite su restauración rápida. La lógica de supervisión automática periódica y captura desatendida se implementará en la fase funcional correspondiente.
-- **Limitación Física:** Si la computadora está apagada, hibernando o en suspensión profunda (ACPI S3/S4), no es posible emitir alertas sonoras ni registrar datos en tiempo real.
+> [!WARNING]
+> La adquisición de un certificado de firma digital comercial (OV o EV) NO garantiza que SmartScreen deje de mostrar advertencias de forma automática.
+
+1. **Estado Actual (Sin Firma Digital):**
+   - Al ejecutar el instalador en Windows 10/11 por primera vez, SmartScreen mostrará la ventana azul preventiva: *"Windows protegió su PC — Microsoft Defender SmartScreen impidió el inicio de una aplicación no reconocida"*.
+   - **Flujo de Ejecución:** El usuario debe pulsar en el enlace **"Más información"** y luego en el botón **"Ejecutar de todas formas"**.
+2. **Realidad de los Certificados de Firma de Código:**
+   - SmartScreen se basa en un **sistema de reputación algorítmica** basado en la telemetría de Windows Defender.
+   - Un certificado nuevo (sea OV o EV) comienza con reputación cero; la advertencia solo desaparece gradualmente a medida que múltiples computadores en el mundo descargan y ejecutan la aplicación sin reportar comportamiento malicioso.
+3. **Procedimiento para Firmar en Producción:**
+   - Adquirir un certificado de firma de código con soporte SHA-256.
+   - Firmar el instalador `.exe` resultante con la herramienta oficial `signtool.exe`:
+     ```cmd
+     signtool sign /tr http://timestamp.digicert.com /td sha256 /fd sha256 /a /sha1 <HUELLA_DEL_CERTIFICADO> TEMPERA_0.1.0_x64-setup.exe
+     ```
 
 ---
 
-### 6. Pipeline de Compilación Automatizada (GitHub Actions)
+### 6. Verificación Posterior a la Instalación
 
-El archivo [.github/workflows/build-windows.yml](file:///Users/anderson/Projects/TEMPERA/.github/workflows/build-windows.yml) define la integración continua para compilar en Windows real:
+Para comprobar que TEMPERA quedó correctamente instalada en Windows:
 
-1. **Runner:** `windows-latest` (Windows Server 2022 con C++ Build Tools y Windows SDK preinstalados).
-2. **Node.js:** Versión 24 LTS (idéntica a la línea base local).
-3. **Rust:** Toolchain estable `x86_64-pc-windows-msvc`.
-4. **Validaciones previas:** `npm ci`, `npm run typecheck`, `npm run lint`, `npm run test` y `cargo test`.
-5. **Generación del Artefacto:** Ejecuta `npm run tauri:build` y publica el instalador `TEMPERA_0.1.0_x64-setup.exe` para descarga directa en GitHub Actions.
-
-#### Pasos para Conectar el Repositorio a GitHub:
-Dado que el repositorio es actualmente 100% local, para ejecutar el workflow en GitHub Actions:
-```bash
-# 1. Crear un repositorio privado o público en GitHub (ej. github.com/<usuario>/tempera)
-# 2. Vincular el repositorio remoto:
-git remote add origin https://github.com/<TU_USUARIO>/tempera.git
-
-# 3. Subir la rama principal:
-git branch -M main
-git push -u origin main
-
-# 4. El workflow 'Compilación del Instalador de Windows (TEMPERA)' se ejecutará automáticamente
-# y el instalador .exe estará disponible en la pestaña 'Actions' > Artefactos.
-```
+1. **Verificación de Accesos Directos:**
+   - Comprobar que existe el acceso directo **TEMPERA** en el Escritorio con su icono corporativo.
+   - Abrir el Menú Inicio, escribir `TEMPERA` y presionar Enter.
+2. **Verificación de Ejecución Limpia:**
+   - Constatar que la ventana gráfica de TEMPERA se abre de forma inmediata y que **no aparece ninguna consola negra de comandos (CMD)** gracias a `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`.
+3. **Verificación de la Bandeja del Sistema:**
+   - Al presionar el botón `X` de la ventana superior derecha, la ventana se oculta y el icono de TEMPERA continúa visible en la bandeja del sistema junto al reloj.
+   - Al hacer clic en el icono de la bandeja, la ventana se restaura al frente.
+4. **Verificación de Persistencia Física:**
+   - Abrir el Explorador de Windows y navegar a `%APPDATA%\com.tempera.control\tempera`.
+   - Verificar la existencia del archivo de base de datos `tempera_data.db`.

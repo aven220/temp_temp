@@ -8,6 +8,9 @@ pub fn record_temperature(
     db: State<DbState>,
     input: NewRecordInput,
 ) -> Result<TemperatureRecord, String> {
+    if db.is_shutting_down() {
+        return Err("El sistema está en proceso de cierre controlado; no se aceptan nuevas operaciones de escritura.".into());
+    }
     let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
 
     // 1. Obtener configuración térmica individual del termómetro

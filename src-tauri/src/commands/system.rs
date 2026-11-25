@@ -129,6 +129,9 @@ pub fn get_recent_audits(db: State<DbState>, limit: i64) -> Result<Vec<AuditLog>
 
 #[tauri::command]
 pub fn trigger_backup(db: State<DbState>, user_id: Option<String>) -> Result<String, String> {
+    if db.is_shutting_down() {
+        return Err("El sistema está en proceso de cierre controlado; no se permiten nuevos respaldos.".into());
+    }
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
     backup::create_sqlite_backup(&conn, &db.backup_dir, user_id.as_deref(), "manual")
         .map_err(|e| e.to_string())

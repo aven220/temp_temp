@@ -46,9 +46,16 @@ pub fn run() {
                     "quit" => {
                         log::info!("Cierre controlado solicitado desde la bandeja del sistema.");
                         if let Some(db_state) = app.try_state::<DbState>() {
-                            if let Ok(conn) = db_state.conn.lock() {
-                                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;");
-                                log::info!("Checkpoint de WAL SQLite completado antes del cierre.");
+                            match db_state.safe_shutdown() {
+                                Ok(cp) => {
+                                    log::info!(
+                                        "Checkpoint WAL TRUNCATE completado antes de salir: busy={}, frames={}/{}",
+                                        cp.busy, cp.checkpointed_frames, cp.log_frames
+                                    );
+                                }
+                                Err(e) => {
+                                    log::error!("Error durante checkpoint de cierre seguro: {:?}", e);
+                                }
                             }
                         }
                         app.exit(0);
@@ -143,5 +150,67 @@ mod tests {
 
         assert_eq!(min_crit, 2.0);
         assert_eq!(max_crit, 8.0);
+    }
+
+    #[test]
+    fn test_sqlite_write_checkpoint_truncate_reopen_cycle() {
+        use uuid::Uuid;
+        let test_dir = std::env::temp_dir().join(format!("tempera_test_{}", Uuid::new_v4()));
+        let db_file = test_dir.join("tempera_persist_test.db");
+        let backup_dir = test_dir.join("backups");
+
+        // 1. Crear e inicializar instancia de base de datos en disco (modo WAL activo)
+        {
+            let db = DbState::new_at_path(db_file.clone(), backup_dir.clone())
+                .expect("Error al inicializar DbState en disco temporal");
+
+            // Verificar que no está cerrándose al inicio
+            assert!(!db.is_shutting_down(), "El estado inicial no debe ser closing");
+
+            // 2. Realizar escrituras de prueba dentro del WAL
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO temperature_records (
+                    id, thermometer_id, user_id, measured_temperature, calibration_applied,
+                    final_temperature, status, recorded_at, measurement_type, notes
+                ) VALUES (?1, 'th-sensor-sup-01', 'usr-admin-001', 4.5, 0.0, 4.5, 'optimal', '2026-11-24T20:00:00Z', 'manual', 'Prueba Ciclo Cierre')",
+                ["rec-test-shutdown-001"],
+            ).expect("Error al escribir registro de prueba");
+            drop(conn);
+
+            // 3. Ejecutar safe_shutdown() con checkpoint TRUNCATE
+            let cp_res = db.safe_shutdown().expect("Fallo durante safe_shutdown");
+            assert_eq!(cp_res.busy, 0, "El checkpoint debe completarse sin bloqueo (busy == 0)");
+            assert!(db.is_shutting_down(), "is_shutting_down debe retornar true tras safe_shutdown");
+        } // Se descartan todas las referencias y conexione previa
+
+        // 4. Reapertura de la base de datos con una nueva conexión independiente
+        {
+            let db_reopened = DbState::new_at_path(db_file.clone(), backup_dir)
+                .expect("Error al reabrir DbState desde el archivo de disco");
+
+            let conn_reopened = db_reopened.conn.lock().unwrap();
+
+            // 5. Verificar integridad de SQLite
+            let integrity: String = conn_reopened
+                .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+                .expect("Error al ejecutar PRAGMA integrity_check");
+            assert_eq!(integrity, "ok", "PRAGMA integrity_check debe responder 'ok'");
+
+            // 6. Verificar que los datos escritos antes del cierre están intactos
+            let (temp, notes): (f64, Option<String>) = conn_reopened
+                .query_row(
+                    "SELECT final_temperature, notes FROM temperature_records WHERE id = 'rec-test-shutdown-001'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .expect("No se encontró el registro escrito antes del checkpoint");
+
+            assert_eq!(temp, 4.5);
+            assert_eq!(notes.as_deref(), Some("Prueba Ciclo Cierre"));
+        }
+
+        // Limpiar directorio temporal
+        let _ = std::fs::remove_dir_all(&test_dir);
     }
 }
