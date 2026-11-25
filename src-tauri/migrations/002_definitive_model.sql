@@ -259,7 +259,10 @@ CREATE TABLE IF NOT EXISTS corrective_actions (
     verified_at_utc TEXT,
     is_effective INTEGER DEFAULT NULL CHECK(is_effective IN (0, 1)),
     created_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
-    CHECK(length(description) >= 10)
+    CHECK(
+        (action_type != 'HISTORICAL_UNCLASSIFIED' AND length(description) >= 10) OR
+        (action_type = 'HISTORICAL_UNCLASSIFIED' AND length(trim(description)) >= 1)
+    )
 );
 
 -- 16. PERÍODOS DE CIERRE MENSUAL
@@ -561,13 +564,45 @@ BEGIN
     SELECT RAISE(ABORT, 'ERR_IMMUTABLE: Deletion of closure_reopenings records is strictly forbidden.');
 END;
 
--- Integridad referencial estricta para adjuntos asociados a lecturas (Hallazgo 10)
-CREATE TRIGGER IF NOT EXISTS trg_file_attachments_reading_fk
+-- Integridad referencial estricta para adjuntos asociados a entidades polimórficas (Prompt 02C)
+-- 1. Adjuntos asociados a mediciones (measurement_reading)
+CREATE TRIGGER IF NOT EXISTS trg_file_attachments_reading_fk_insert
 BEFORE INSERT ON file_attachments
 WHEN NEW.entity_type = 'measurement_reading'
 BEGIN
     SELECT CASE
         WHEN NOT EXISTS (SELECT 1 FROM measurement_readings WHERE id = NEW.entity_id)
         THEN RAISE(ABORT, 'ERR_FK_ATTACHMENT: Referenced measurement_readings record does not exist.')
+    END;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_file_attachments_reading_fk_update
+BEFORE UPDATE OF entity_id, entity_type ON file_attachments
+WHEN NEW.entity_type = 'measurement_reading'
+BEGIN
+    SELECT CASE
+        WHEN NOT EXISTS (SELECT 1 FROM measurement_readings WHERE id = NEW.entity_id)
+        THEN RAISE(ABORT, 'ERR_FK_ATTACHMENT: Referenced measurement_readings record does not exist.')
+    END;
+END;
+
+-- 2. Adjuntos asociados a reaperturas de cierre (closure_reopening)
+CREATE TRIGGER IF NOT EXISTS trg_file_attachments_reopening_fk_insert
+BEFORE INSERT ON file_attachments
+WHEN NEW.entity_type = 'closure_reopening'
+BEGIN
+    SELECT CASE
+        WHEN NOT EXISTS (SELECT 1 FROM closure_reopenings WHERE id = NEW.entity_id)
+        THEN RAISE(ABORT, 'ERR_FK_ATTACHMENT: Referenced closure_reopenings record does not exist.')
+    END;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_file_attachments_reopening_fk_update
+BEFORE UPDATE OF entity_id, entity_type ON file_attachments
+WHEN NEW.entity_type = 'closure_reopening'
+BEGIN
+    SELECT CASE
+        WHEN NOT EXISTS (SELECT 1 FROM closure_reopenings WHERE id = NEW.entity_id)
+        THEN RAISE(ABORT, 'ERR_FK_ATTACHMENT: Referenced closure_reopenings record does not exist.')
     END;
 END;

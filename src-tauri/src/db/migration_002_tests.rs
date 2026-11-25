@@ -69,12 +69,16 @@ mod tests {
             [],
         ).unwrap();
 
-        // 7. Incidencias con acción correctiva documentada
+        // 7. Incidencias con diversos casos de acción correctiva (texto normal, texto corto <10, vacío, espacios, NULL)
         conn.execute(
             "INSERT INTO incidents (
                 id, thermometer_id, temperature_record_id, severity, title, description, detected_at, reported_by_user_id, status, corrective_action, resolved_by_user_id, resolved_at
              ) VALUES 
-             ('inc-01', 'th-cal-01', 'rec-del-02', 'critical', 'Excursión Térmica Reportada', 'Temperatura crítica registrada inicialmente', '2026-11-20T08:15:00Z', 'usr-op-001', 'resolved', 'Verificación de sensor físico y descarte de lectura falsa', 'usr-admin-001', '2026-11-20T08:25:00Z')",
+             ('inc-01', 'th-cal-01', 'rec-del-02', 'critical', 'Excursión Térmica Reportada', 'Temperatura crítica registrada inicialmente', '2026-11-20T08:15:00Z', 'usr-op-001', 'resolved', 'Verificación de sensor físico y descarte de lectura falsa', 'usr-admin-001', '2026-11-20T08:25:00Z'),
+             ('inc-02-short', 'th-cal-01', 'rec-norm-01', 'warning', 'Desviación Menor', 'Ligera oscilación', '2026-11-20T09:00:00Z', 'usr-op-001', 'resolved', 'Ajuste', 'usr-sup-001', '2026-11-20T09:10:00Z'),
+             ('inc-03-empty', 'th-cal-01', 'rec-norm-01', 'warning', 'Alerta sin texto', 'Sin acción', '2026-11-20T09:15:00Z', 'usr-op-001', 'open', '', NULL, NULL),
+             ('inc-04-spaces', 'th-cal-01', 'rec-norm-01', 'warning', 'Alerta con espacios', 'Espacios', '2026-11-20T09:20:00Z', 'usr-op-001', 'open', '   ', NULL, NULL),
+             ('inc-05-null', 'th-cal-01', 'rec-norm-01', 'warning', 'Alerta NULL', 'Null action', '2026-11-20T09:25:00Z', 'usr-op-001', 'open', NULL, NULL, NULL)",
             [],
         ).unwrap();
 
@@ -324,7 +328,6 @@ mod tests {
         create_populated_001_db(&mut conn);
 
         // Inyectar un registro inválido que provocará un error de clave foránea durante la migración de datos
-        // Insertamos un termómetro con equipment_id inexistente deshabilitando temporalmente foreign_keys
         conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
         conn.execute(
             "INSERT INTO thermometers (id, equipment_id, name, code, temp_min_critical, temp_min_warning, temp_max_warning, temp_max_critical)
@@ -408,7 +411,7 @@ mod tests {
     }
 
     // =========================================================================
-    // TEST K: Detección exhaustiva de alteración de campos en auditoría (Hallazgo 01)
+    // TEST K: Detección exhaustiva de alteración de campos en auditoría (Prompt 02C Sec 2)
     // =========================================================================
     #[test]
     fn test_k_audit_tampering_detection_field_by_field() {
@@ -422,7 +425,8 @@ mod tests {
 
         // Helper para clonar la base temporal, deshabilitar triggers y forzar una mutación en campo específico
         let fields_to_test = [
-            ("user_id", "UPDATE audit_trail SET user_id = 'usr-hacked' WHERE sequence_number = 1"),
+            ("sequence_number", "UPDATE audit_trail SET sequence_number = 999 WHERE sequence_number = 2"),
+            ("user_id", "UPDATE audit_trail SET user_id = 'usr-op-001' WHERE sequence_number = 1"),
             ("previous_state_json", "UPDATE audit_trail SET previous_state_json = '{\"tampered\":true}' WHERE sequence_number = 1"),
             ("new_state_json", "UPDATE audit_trail SET new_state_json = '{\"name\":\"Hacked Name\"}' WHERE sequence_number = 1"),
             ("reason", "UPDATE audit_trail SET reason = 'Razón falsificada' WHERE sequence_number = 1"),
@@ -435,13 +439,11 @@ mod tests {
         ];
 
         for (field_name, sql_mutation) in fields_to_test {
-            // Clonar la base de datos en memoria para probar de forma aislada cada campo
             let mut test_conn = Connection::open_in_memory().unwrap();
             test_conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
             create_populated_001_db(&mut test_conn);
             migrations::apply_migration_002(&mut test_conn).unwrap();
 
-            // Deshabilitar temporalmente triggers y foreign keys para simular manipulación directa del archivo SQLite en disco
             test_conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
             test_conn.execute("DROP TRIGGER trg_audit_trail_no_update", []).unwrap();
             test_conn.execute(sql_mutation, []).unwrap();
@@ -449,6 +451,23 @@ mod tests {
 
             let report = validate_audit_chain(&test_conn).unwrap();
             assert!(!report.is_valid, "La alteración forzada en el campo '{}' DEBE ser detectada por validate_audit_chain", field_name);
+        }
+
+        // Prueba específica de alteración exclusiva de sequence_number de un registro intermedio (Prompt 02C Sec 2)
+        {
+            let mut test_conn = Connection::open_in_memory().unwrap();
+            test_conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+            create_populated_001_db(&mut test_conn);
+            migrations::apply_migration_002(&mut test_conn).unwrap();
+
+            test_conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+            test_conn.execute("DROP TRIGGER trg_audit_trail_no_update", []).unwrap();
+            // Modificamos exclusivamente sequence_number del registro intermedio 2
+            test_conn.execute("UPDATE audit_trail SET sequence_number = 42 WHERE sequence_number = 2", []).unwrap();
+            test_conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+
+            let report = validate_audit_chain(&test_conn).unwrap();
+            assert!(!report.is_valid, "Modificar exclusivamente sequence_number de un registro intermedio debe invalidar la cadena");
         }
 
         // Probar eliminación de un registro intermedio
@@ -501,7 +520,7 @@ mod tests {
     }
 
     // =========================================================================
-    // TEST M: Alcances y mínimo privilegio por rol (Hallazgo 05)
+    // TEST M: Alcances y mínimo privilegio por rol (Prompt 02C Sec 5)
     // =========================================================================
     #[test]
     fn test_m_permissions_minimum_privilege_by_role() {
@@ -541,10 +560,17 @@ mod tests {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         ).unwrap();
         assert_eq!((aud_m, aud_j, aud_a), (0, 0, 1), "El auditor solo tiene facultades de consulta de auditoría");
+
+        // Comprobar que can_audit=1 NO otorga permisos de UPDATE o DELETE en audit_trail
+        let upd_audit = conn.execute("UPDATE audit_trail SET reason = 'Alterado por auditor' WHERE sequence_number = 1", []);
+        assert!(upd_audit.is_err(), "can_audit=1 NO permite modificar audit_trail (protegido por trigger incondicional)");
+
+        let del_audit = conn.execute("DELETE FROM audit_trail WHERE sequence_number = 1", []);
+        assert!(del_audit.is_err(), "can_audit=1 NO permite eliminar registros de audit_trail");
     }
 
     // =========================================================================
-    // TEST N: Migración estructurada de acciones correctivas (Hallazgo 06)
+    // TEST N: Preservación exacta de acciones correctivas históricas (Prompt 02C Sec 4)
     // =========================================================================
     #[test]
     fn test_n_corrective_actions_structured_migration() {
@@ -553,16 +579,38 @@ mod tests {
         create_populated_001_db(&mut conn);
         migrations::apply_migration_002(&mut conn).unwrap();
 
-        let (inc_id, action_type, desc, exec_by): (String, String, String, String) = conn.query_row(
-            "SELECT incident_id, action_type, description, executed_by_user_id FROM corrective_actions WHERE id = 'ca-leg-inc-01'",
+        // 1. Texto normal (>= 10 chars): exactamente preservado sin palabras añadidas
+        let (inc1_id, inc1_type, inc1_desc, inc1_exec, inc1_verif): (String, String, String, String, Option<String>) = conn.query_row(
+            "SELECT incident_id, action_type, description, executed_by_user_id, verified_by_user_id FROM corrective_actions WHERE incident_id = 'inc-01'",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)? , r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         ).unwrap();
+        assert_eq!(inc1_id, "inc-01");
+        assert_eq!(inc1_type, "HISTORICAL_UNCLASSIFIED");
+        assert_eq!(inc1_desc, "Verificación de sensor físico y descarte de lectura falsa");
+        assert_eq!(inc1_exec, "usr-admin-001");
+        assert_eq!(inc1_verif, None, "No deben inventarse verificadores");
 
-        assert_eq!(inc_id, "inc-01");
-        assert_eq!(action_type, "HISTORICAL_UNCLASSIFIED");
-        assert_eq!(desc, "Verificación de sensor físico y descarte de lectura falsa");
-        assert_eq!(exec_by, "usr-admin-001");
+        // 2. Texto corto (< 10 chars): exactamente 'Ajuste', sin agregar sufijos artificiales
+        let (inc2_desc, inc2_type): (String, String) = conn.query_row(
+            "SELECT description, action_type FROM corrective_actions WHERE incident_id = 'inc-02-short'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(inc2_desc, "Ajuste", "El texto histórico corto (<10 chars) debe preservarse exactamente sin sufijos inventados");
+        assert_eq!(inc2_type, "HISTORICAL_UNCLASSIFIED");
+
+        // 3. Casos vacío (''), espacios ('   ') y NULL: NO deben generar filas en corrective_actions
+        let empty_count: i64 = conn.query_row(
+            "SELECT COUNT(1) FROM corrective_actions WHERE incident_id IN ('inc-03-empty', 'inc-04-spaces', 'inc-05-null')",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(empty_count, 0, "Incidentes con acción vacía, espacios o NULL no deben generar registros en corrective_actions");
+
+        // Total de acciones correctivas migradas debe ser exactamente 2 (inc-01 e inc-02-short)
+        let total_ca: i64 = conn.query_row("SELECT COUNT(1) FROM corrective_actions", [], |r| r.get(0)).unwrap();
+        assert_eq!(total_ca, 2, "Deben haberse creado exactamente 2 acciones correctivas correspondientes a las documentadas");
     }
 
     // =========================================================================
@@ -591,11 +639,9 @@ mod tests {
             [],
         ).unwrap();
 
-        // UPDATE en monthly_closure_versions debe ser abortado
         let upd_ver = conn.execute("UPDATE monthly_closure_versions SET compliance_percentage = 100.0 WHERE id = 'ver-nov-01'", []);
         assert!(upd_ver.is_err(), "UPDATE en monthly_closure_versions debe ser abortado por trigger ERR_IMMUTABLE");
 
-        // DELETE en monthly_closure_versions debe ser abortado
         let del_ver = conn.execute("DELETE FROM monthly_closure_versions WHERE id = 'ver-nov-01'", []);
         assert!(del_ver.is_err(), "DELETE en monthly_closure_versions debe ser abortado por trigger ERR_IMMUTABLE");
 
@@ -635,31 +681,119 @@ mod tests {
     }
 
     // =========================================================================
-    // TEST Q: Integridad referencial de adjuntos para lecturas (Hallazgo 10)
+    // TEST Q: Integridad referencial de adjuntos para lecturas y reaperturas (Prompt 02C Sec 3)
     // =========================================================================
     #[test]
-    fn test_q_reading_file_attachments_integrity() {
+    fn test_q_reading_and_reopening_file_attachments_integrity() {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
         create_populated_001_db(&mut conn);
         migrations::apply_migration_002(&mut conn).unwrap();
 
-        // 1. Adjunto asociado a lectura existente es aceptado
-        let valid_att = conn.execute(
+        // ---------------------------------------------------------------------
+        // 1. Pruebas con measurement_reading
+        // ---------------------------------------------------------------------
+        // 1.1 Inserción con lectura existente (éxito)
+        let valid_att_reading = conn.execute(
             "INSERT INTO file_attachments (
                 id, entity_type, entity_id, file_name, mime_type, file_size_bytes, sha256_checksum, relative_storage_path, uploaded_by_user_id
             ) VALUES ('att-read-01', 'measurement_reading', 'rec-norm-01', 'foto_sensor.jpg', 'image/jpeg', 102400, 'hash_jpg_123', 'readings/rec-norm-01.jpg', 'usr-op-001')",
             [],
         );
-        assert!(valid_att.is_ok(), "Debe permitirse asociar adjuntos a measurement_readings existentes");
+        assert!(valid_att_reading.is_ok(), "Debe permitirse asociar adjuntos a measurement_readings existentes");
 
-        // 2. Adjunto asociado a lectura inexistente es rechazado por trigger
-        let invalid_att = conn.execute(
+        // 1.2 Inserción con lectura inexistente (rechazado por trigger)
+        let invalid_att_reading = conn.execute(
             "INSERT INTO file_attachments (
                 id, entity_type, entity_id, file_name, mime_type, file_size_bytes, sha256_checksum, relative_storage_path, uploaded_by_user_id
             ) VALUES ('att-read-02', 'measurement_reading', 'rec-NO-EXISTE', 'foto2.jpg', 'image/jpeg', 102400, 'hash_jpg_456', 'readings/none.jpg', 'usr-op-001')",
             [],
         );
-        assert!(invalid_att.is_err(), "trg_file_attachments_reading_fk debe abortar si la lectura no existe");
+        assert!(invalid_att_reading.is_err(), "Inserción con lectura inexistente debe ser abortada por trg_file_attachments_reading_fk_insert");
+
+        // 1.3 Actualización de entity_id hacia lectura inexistente (rechazado)
+        let upd_invalid_reading = conn.execute(
+            "UPDATE file_attachments SET entity_id = 'rec-INEXISTENTE' WHERE id = 'att-read-01'",
+            [],
+        );
+        assert!(upd_invalid_reading.is_err(), "Actualización a lectura inexistente debe ser abortada por trg_file_attachments_reading_fk_update");
+
+        // 1.4 Actualización válida hacia otra lectura existente (éxito)
+        let upd_valid_reading = conn.execute(
+            "UPDATE file_attachments SET entity_id = 'rec-uncal-03' WHERE id = 'att-read-01'",
+            [],
+        );
+        assert!(upd_valid_reading.is_ok(), "Actualización a otra lectura existente debe completarse con éxito");
+
+        // 1.5 Comportamiento al eliminar la lectura relacionada (rechazado por trigger de inmutabilidad)
+        let del_reading = conn.execute("DELETE FROM measurement_readings WHERE id = 'rec-uncal-03'", []);
+        assert!(del_reading.is_err(), "Eliminación de la lectura relacionada debe ser rechazada");
+
+        // ---------------------------------------------------------------------
+        // 2. Pruebas con closure_reopening
+        // ---------------------------------------------------------------------
+        // Crear primero período, versión y reapertura legítima
+        conn.execute(
+            "INSERT INTO monthly_closure_periods (id, measurement_point_id, year, month, status, current_version_number)
+             VALUES ('per-adj-test', 'th-cal-01', 2026, 12, 'CLOSED', 1)",
+            [],
+        ).unwrap();
+
+        conn.execute(
+            "INSERT INTO monthly_closure_versions (
+                id, period_id, version_number, total_obligations, total_fulfilled_ontime, total_fulfilled_late,
+                total_omitted, total_justified, compliance_percentage, total_thermal_deviations, open_incidents_count,
+                readings_merkle_root_hash, pdf_report_sha256, closed_by_user_id
+            ) VALUES ('ver-adj-test', 'per-adj-test', 1, 10, 10, 0, 0, 0, 100.0, 0, 0, 'm1', 'p1', 'usr-admin-001')",
+            [],
+        ).unwrap();
+
+        conn.execute(
+            "INSERT INTO closure_reopenings (id, period_id, previous_version_id, justification, authorized_by_user_id)
+             VALUES ('reop-test-01', 'per-adj-test', 'ver-adj-test', 'Justificación documentada para adjunto de reapertura', 'usr-admin-001')",
+            [],
+        ).unwrap();
+
+        conn.execute(
+            "INSERT INTO closure_reopenings (id, period_id, previous_version_id, justification, authorized_by_user_id)
+             VALUES ('reop-test-02', 'per-adj-test', 'ver-adj-test', 'Segunda reapertura documentada para prueba', 'usr-admin-001')",
+            [],
+        ).unwrap();
+
+        // 2.1 Inserción con reapertura existente (éxito)
+        let valid_att_reop = conn.execute(
+            "INSERT INTO file_attachments (
+                id, entity_type, entity_id, file_name, mime_type, file_size_bytes, sha256_checksum, relative_storage_path, uploaded_by_user_id
+            ) VALUES ('att-reop-01', 'closure_reopening', 'reop-test-01', 'acta_reapertura.pdf', 'application/pdf', 204800, 'hash_pdf_789', 'reopenings/reop-01.pdf', 'usr-admin-001')",
+            [],
+        );
+        assert!(valid_att_reop.is_ok(), "Debe permitirse asociar adjuntos a closure_reopenings existentes");
+
+        // 2.2 Inserción con reapertura inexistente (rechazado por trigger)
+        let invalid_att_reop = conn.execute(
+            "INSERT INTO file_attachments (
+                id, entity_type, entity_id, file_name, mime_type, file_size_bytes, sha256_checksum, relative_storage_path, uploaded_by_user_id
+            ) VALUES ('att-reop-02', 'closure_reopening', 'reop-NO-EXISTE', 'acta2.pdf', 'application/pdf', 204800, 'hash_pdf_999', 'reopenings/none.pdf', 'usr-admin-001')",
+            [],
+        );
+        assert!(invalid_att_reop.is_err(), "Inserción con reapertura inexistente debe ser abortada por trg_file_attachments_reopening_fk_insert");
+
+        // 2.3 Actualización de entity_id hacia reapertura inexistente (rechazado)
+        let upd_invalid_reop = conn.execute(
+            "UPDATE file_attachments SET entity_id = 'reop-INEXISTENTE' WHERE id = 'att-reop-01'",
+            [],
+        );
+        assert!(upd_invalid_reop.is_err(), "Actualización a reapertura inexistente debe ser abortada por trg_file_attachments_reopening_fk_update");
+
+        // 2.4 Actualización válida hacia otra reapertura existente (éxito)
+        let upd_valid_reop = conn.execute(
+            "UPDATE file_attachments SET entity_id = 'reop-test-02' WHERE id = 'att-reop-01'",
+            [],
+        );
+        assert!(upd_valid_reop.is_ok(), "Actualización a otra reapertura existente debe completarse con éxito");
+
+        // 2.5 Comportamiento al eliminar la reapertura relacionada (rechazado por trigger de inmutabilidad)
+        let del_reop = conn.execute("DELETE FROM closure_reopenings WHERE id = 'reop-test-02'", []);
+        assert!(del_reop.is_err(), "Eliminación de la reapertura relacionada debe ser rechazada");
     }
 }

@@ -358,6 +358,7 @@ pub fn apply_migration_002(conn: &mut Connection) -> TemperaResult<()> {
         )?;
 
         // Desdoblamiento estructurado de acciones correctivas hacia corrective_actions (Tabla 15)
+        // Preserva el texto histórico EXACTO sin añadir palabras o sufijos inventados (Prompt 02C)
         tx.execute(
             "INSERT OR IGNORE INTO corrective_actions (
                 id, incident_id, action_type, description, executed_by_user_id, executed_at_utc,
@@ -367,10 +368,7 @@ pub fn apply_migration_002(conn: &mut Connection) -> TemperaResult<()> {
                 'ca-leg-' || id,
                 id,
                 'HISTORICAL_UNCLASSIFIED',
-                CASE 
-                    WHEN length(trim(corrective_action)) >= 10 THEN trim(corrective_action)
-                    ELSE trim(corrective_action) || ' [Acción histórica 001]'
-                END,
+                trim(corrective_action),
                 COALESCE(resolved_by_user_id, reported_by_user_id),
                 COALESCE(resolved_at, detected_at),
                 NULL,
@@ -378,7 +376,7 @@ pub fn apply_migration_002(conn: &mut Connection) -> TemperaResult<()> {
                 CASE WHEN status IN ('resolved', 'closed') THEN 1 ELSE NULL END,
                 COALESCE(created_at, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
             FROM legacy_incidents
-            WHERE corrective_action IS NOT NULL AND trim(corrective_action) != ''",
+            WHERE corrective_action IS NOT NULL AND length(trim(corrective_action)) > 0",
             [],
         )?;
     }
@@ -477,6 +475,7 @@ pub const GENESIS_AUDIT_HASH: &str = "000000000000000000000000000000000000000000
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CanonicalAuditRecord<'a> {
+    pub sequence_number: i64,
     pub id: &'a str,
     pub timestamp_utc: &'a str,
     pub user_id: Option<&'a str>,
@@ -546,6 +545,22 @@ pub fn validate_audit_chain(conn: &Connection) -> TemperaResult<AuditChainValida
              origin, prev_hash, stored_curr_hash) = row_res?;
         total += 1;
 
+        // 1. Verificar secuencia estrictamente monótona (1, 2, 3...)
+        let expected_sequence = (idx + 1) as i64;
+        if seq != expected_sequence {
+            return Ok(AuditChainValidationReport {
+                total_records: total,
+                is_valid: false,
+                broken_index: Some(idx),
+                broken_record_id: Some(id.clone()),
+                error_details: Some(format!(
+                    "Discontinuidad en sequence_number en registro {} (id: {}): almacenado '{}', esperado '{}'",
+                    idx, id, seq, expected_sequence
+                )),
+            });
+        }
+
+        // 2. Verificar enlace con previous_hash
         if prev_hash != expected_prev_hash {
             return Ok(AuditChainValidationReport {
                 total_records: total,
@@ -559,7 +574,9 @@ pub fn validate_audit_chain(conn: &Connection) -> TemperaResult<AuditChainValida
             });
         }
 
+        // 3. Recalcular hash canónico sobre TODOS los campos, incluyendo sequence_number
         let record = CanonicalAuditRecord {
+            sequence_number: seq,
             id: &id,
             timestamp_utc: &ts,
             user_id: user_id.as_deref(),
@@ -643,11 +660,13 @@ fn migrate_audit_logs_with_chaining(tx: &rusqlite::Transaction) -> TemperaResult
         .collect();
 
     let mut prev_hash = GENESIS_AUDIT_HASH.to_string();
+    let mut current_seq: i64 = 1;
 
     for log in logs {
         let client_context = "{\"migrated_from\":\"audit_logs_v1\"}";
         let entity_id = log.entity_id.unwrap_or_default();
         let record = CanonicalAuditRecord {
+            sequence_number: current_seq,
             id: &log.id,
             timestamp_utc: &log.created_at,
             user_id: log.user_id.as_deref(),
@@ -667,11 +686,12 @@ fn migrate_audit_logs_with_chaining(tx: &rusqlite::Transaction) -> TemperaResult
 
         tx.execute(
             "INSERT INTO audit_trail (
-                id, timestamp_utc, user_id, action, entity_type, entity_id,
+                sequence_number, id, timestamp_utc, user_id, action, entity_type, entity_id,
                 previous_state_json, new_state_json, reason, ip_address, client_context_json,
                 previous_record_hash, current_record_hash, event_origin
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'LEGACY_IMPORT')",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'LEGACY_IMPORT')",
             rusqlite::params![
+                current_seq,
                 log.id,
                 log.created_at,
                 log.user_id,
@@ -689,6 +709,7 @@ fn migrate_audit_logs_with_chaining(tx: &rusqlite::Transaction) -> TemperaResult
         )?;
 
         prev_hash = current_hash;
+        current_seq += 1;
     }
 
     // Registrar evento nativo de culminación de migración 002
@@ -696,11 +717,12 @@ fn migrate_audit_logs_with_chaining(tx: &rusqlite::Transaction) -> TemperaResult
     let now_utc = chrono::Utc::now().to_rfc3339();
     let prev_state = "{\"schema_version\":1}";
     let new_state = "{\"schema_version\":2}";
-    let reason = "Aplicación formal del modelo de datos definitivo de 24 tablas (Prompt 02B)";
+    let reason = "Aplicación formal del modelo de datos definitivo de 24 tablas (Prompt 02C)";
     let ip = "127.0.0.1";
     let client_ctx = "{\"app_version\":\"2.0.0\",\"migrator\":\"tempera_engine\"}";
 
     let migration_record = CanonicalAuditRecord {
+        sequence_number: current_seq,
         id: &migration_event_id,
         timestamp_utc: &now_utc,
         user_id: Some("usr-admin-001"),
@@ -720,12 +742,13 @@ fn migrate_audit_logs_with_chaining(tx: &rusqlite::Transaction) -> TemperaResult
 
     tx.execute(
         "INSERT INTO audit_trail (
-            id, timestamp_utc, user_id, action, entity_type, entity_id,
+            sequence_number, id, timestamp_utc, user_id, action, entity_type, entity_id,
             previous_state_json, new_state_json, reason, ip_address, client_context_json,
             previous_record_hash, current_record_hash, event_origin
-        ) VALUES (?1, ?2, 'usr-admin-001', 'MIGRATION_002_EXECUTED', 'schema_migrations', 'v2',
-            ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'SYSTEM_GENERATED_V2')",
+        ) VALUES (?1, ?2, ?3, 'usr-admin-001', 'MIGRATION_002_EXECUTED', 'schema_migrations', 'v2',
+            ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'SYSTEM_GENERATED_V2')",
         rusqlite::params![
+            current_seq,
             migration_event_id,
             now_utc,
             prev_state,
