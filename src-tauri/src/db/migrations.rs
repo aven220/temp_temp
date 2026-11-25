@@ -1,10 +1,12 @@
 use rusqlite::Connection;
-use crate::error::TemperaResult;
+use sha2::{Digest, Sha256};
+use crate::error::{TemperaError, TemperaResult};
 
 const MIGRATION_001_SQL: &str = include_str!("../../migrations/001_initial_schema.sql");
+const MIGRATION_002_SQL: &str = include_str!("../../migrations/002_definitive_model.sql");
 
 pub fn run_migrations(conn: &mut Connection) -> TemperaResult<()> {
-    // 1. Asegurar tabla de control de migraciones
+    // 1. Asegurar tabla de control de versiones de esquema
     conn.execute(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
             version INTEGER PRIMARY KEY,
@@ -16,7 +18,7 @@ pub fn run_migrations(conn: &mut Connection) -> TemperaResult<()> {
     )?;
 
     // 2. Comprobar si migración 1 ya fue aplicada
-    let already_applied: bool = conn
+    let v1_applied: bool = conn
         .query_row(
             "SELECT COUNT(1) FROM schema_migrations WHERE version = 1",
             [],
@@ -25,30 +27,39 @@ pub fn run_migrations(conn: &mut Connection) -> TemperaResult<()> {
         .map(|count| count > 0)
         .unwrap_or(false);
 
-    if !already_applied {
+    if !v1_applied {
         log::info!("Aplicando migración inicial 001_initial_schema...");
-        
         let tx = conn.transaction()?;
         tx.execute_batch(MIGRATION_001_SQL)?;
-
-        // Registrar migración aplicada
         tx.execute(
             "INSERT INTO schema_migrations (version, name, checksum) VALUES (?1, ?2, ?3)",
             (1, "001_initial_schema", "initial_v1_sha256"),
         )?;
-
-        // Semillado inicial seguro (Configuraciones iniciales y cuenta Superadmin por defecto)
-        seed_initial_data(&tx)?;
-
+        seed_initial_data_v1(&tx)?;
         tx.commit()?;
         log::info!("Migración 001 aplicada con éxito.");
+    }
+
+    // 3. Comprobar si migración 2 ya fue aplicada
+    let v2_applied: bool = conn
+        .query_row(
+            "SELECT COUNT(1) FROM schema_migrations WHERE version = 2",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|count| count > 0)
+        .unwrap_or(false);
+
+    if !v2_applied {
+        log::info!("Aplicando migración definitiva 002_definitive_model...");
+        apply_migration_002(conn)?;
+        log::info!("Migración 002 aplicada y verificada con éxito.");
     }
 
     Ok(())
 }
 
-fn seed_initial_data(tx: &rusqlite::Transaction) -> TemperaResult<()> {
-    // 1. Ajustes del sistema iniciales
+fn seed_initial_data_v1(tx: &rusqlite::Transaction) -> TemperaResult<()> {
     tx.execute(
         "INSERT OR IGNORE INTO system_settings (key, value, value_type, description, category) VALUES
         ('app_name', 'TEMPERA', 'string', 'Nombre del sistema de control', 'general'),
@@ -59,8 +70,6 @@ fn seed_initial_data(tx: &rusqlite::Transaction) -> TemperaResult<()> {
         [],
     )?;
 
-    // 2. Usuario Superadmin inicial (password por defecto hash seguro para inicialización)
-    // Hash SHA256 de "admin123" para inicio seguro inicial:
     let default_pass_hash = "240be518fabd2724ddb6f04eeb1da5967448d7e831c08c8fa82280f1a30e7906";
     let admin_id = "usr-admin-001";
     tx.execute(
@@ -69,7 +78,6 @@ fn seed_initial_data(tx: &rusqlite::Transaction) -> TemperaResult<()> {
         (admin_id, default_pass_hash),
     )?;
 
-    // 3. Área de ejemplo inicial: "Farmacia y Cadena de Frío"
     let area_id = "area-farmacia-01";
     tx.execute(
         "INSERT OR IGNORE INTO areas (id, name, code, description) 
@@ -77,7 +85,6 @@ fn seed_initial_data(tx: &rusqlite::Transaction) -> TemperaResult<()> {
         [area_id],
     )?;
 
-    // 4. Equipo de ejemplo inicial: "Refrigerador de Biológicos #1"
     let equip_id = "eq-refri-bio-01";
     tx.execute(
         "INSERT OR IGNORE INTO equipment (id, area_id, name, code, brand, model, equipment_type) 
@@ -85,7 +92,6 @@ fn seed_initial_data(tx: &rusqlite::Transaction) -> TemperaResult<()> {
         (equip_id, area_id),
     )?;
 
-    // 5. Termómetro de ejemplo con rangos individuales configurados (2°C a 8°C norma OMS)
     let thermo_id = "th-sensor-sup-01";
     tx.execute(
         "INSERT OR IGNORE INTO thermometers (
@@ -96,7 +102,6 @@ fn seed_initial_data(tx: &rusqlite::Transaction) -> TemperaResult<()> {
         (thermo_id, equip_id),
     )?;
 
-    // 6. Horarios configurables de medición para este termómetro (ejemplo: 2 tomas diarias configuradas de forma editable)
     tx.execute(
         "INSERT OR IGNORE INTO measurement_schedules (id, thermometer_id, name, target_time, tolerance_minutes) 
          VALUES 
@@ -105,7 +110,6 @@ fn seed_initial_data(tx: &rusqlite::Transaction) -> TemperaResult<()> {
         [thermo_id],
     )?;
 
-    // 7. Registro de auditoría del semillado
     tx.execute(
         "INSERT INTO audit_logs (id, user_id, action, entity_type, details) 
          VALUES ('aud-seed-01', ?1, 'SYSTEM_INIT', 'database', 'Inicialización exitosa de base de datos TEMPERA v1')",
@@ -113,4 +117,667 @@ fn seed_initial_data(tx: &rusqlite::Transaction) -> TemperaResult<()> {
     )?;
 
     Ok(())
+}
+
+pub fn apply_migration_002(conn: &mut Connection) -> TemperaResult<()> {
+    // A. Preparación segura de esquema previo antes de la transacción principal
+    // 1. Si existe la tabla `incidents` de 001 con thermometer_id, renombrar a `legacy_incidents`
+    if table_exists(conn, "incidents")? && column_exists(conn, "incidents", "thermometer_id")? {
+        if !table_exists(conn, "legacy_incidents")? {
+            conn.execute("ALTER TABLE incidents RENAME TO legacy_incidents", [])?;
+        }
+    }
+
+    // 2. Iniciar transacción atómica e inmediata para la migración estructural y de datos
+    let tx = conn.transaction()?;
+
+    // 3. Modificaciones controladas de columnas en tablas compartidas (areas, equipment, users)
+    if table_exists_tx(&tx, "areas")? {
+        if !column_exists_tx(&tx, "areas", "facility_id")? {
+            tx.execute("ALTER TABLE areas ADD COLUMN facility_id TEXT NOT NULL DEFAULT 'SEDE-PRINCIPAL'", [])?;
+        }
+        if !column_exists_tx(&tx, "areas", "floor_or_location")? {
+            tx.execute("ALTER TABLE areas ADD COLUMN floor_or_location TEXT", [])?;
+        }
+    }
+
+    if table_exists_tx(&tx, "equipment")? {
+        if !column_exists_tx(&tx, "equipment", "facility_id")? {
+            tx.execute("ALTER TABLE equipment ADD COLUMN facility_id TEXT NOT NULL DEFAULT 'SEDE-PRINCIPAL'", [])?;
+        }
+        if !column_exists_tx(&tx, "equipment", "criticality_level")? {
+            tx.execute("ALTER TABLE equipment ADD COLUMN criticality_level TEXT NOT NULL DEFAULT 'STANDARD'", [])?;
+        }
+    }
+
+    if table_exists_tx(&tx, "users")? {
+        if !column_exists_tx(&tx, "users", "must_change_password")? {
+            tx.execute("ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0", [])?;
+        }
+    }
+
+    // 4. Ejecutar el DDL definitivo de las 24 tablas, vistas, índices y triggers
+    tx.execute_batch(MIGRATION_002_SQL)?;
+
+    // 5. Migración de Datos Históricos
+    // 5.1. Actualizar facility_id en areas y equipment existentes
+    tx.execute("UPDATE areas SET facility_id = 'SEDE-PRINCIPAL' WHERE facility_id IS NULL OR facility_id = ''", [])?;
+    tx.execute("UPDATE equipment SET facility_id = 'SEDE-PRINCIPAL' WHERE facility_id IS NULL OR facility_id = ''", [])?;
+
+    // 5.2. Asignar historial inicial de ubicación de equipos
+    tx.execute(
+        "INSERT OR IGNORE INTO equipment_location_history (
+            id, equipment_id, area_id, assigned_from_utc, assigned_to_utc, reason, moved_by_user_id
+        )
+        SELECT 
+            'loc-' || id,
+            id,
+            area_id,
+            COALESCE(created_at, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+            NULL,
+            'Ubicación inicial importada de migración 001',
+            'usr-admin-001'
+        FROM equipment",
+        [],
+    )?;
+
+    // 5.3. Migrar thermometers a measurement_points
+    if table_exists_tx(&tx, "thermometers")? {
+        tx.execute(
+            "INSERT OR IGNORE INTO measurement_points (
+                id, equipment_id, code, name, position_type, is_active, created_at_utc
+            )
+            SELECT 
+                id,
+                equipment_id,
+                code,
+                name,
+                CASE 
+                    WHEN location_in_equipment LIKE '%superior%' THEN 'top_shelf'
+                    WHEN location_in_equipment LIKE '%inferior%' THEN 'bottom_shelf'
+                    WHEN location_in_equipment LIKE '%puerta%' THEN 'door'
+                    WHEN location_in_equipment LIKE '%sonda%' THEN 'internal_logger'
+                    ELSE 'middle_shelf'
+                END,
+                is_active,
+                COALESCE(created_at, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+            FROM thermometers",
+            [],
+        )?;
+
+        // 5.4. Extraer rangos de temperatura iniciales versión 1 desde thermometers
+        tx.execute(
+            "INSERT OR IGNORE INTO temperature_ranges (
+                id, measurement_point_id, version_number,
+                min_critical_temp, min_warning_temp, max_warning_temp, max_critical_temp,
+                valid_from_utc, valid_to_utc, change_reason, created_by_user_id, created_at_utc
+            )
+            SELECT 
+                'tr-init-' || id,
+                id,
+                1,
+                temp_min_critical,
+                temp_min_warning,
+                temp_max_warning,
+                temp_max_critical,
+                COALESCE(created_at, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                NULL,
+                'Configuración inicial de rangos importada de termómetros 001',
+                'usr-admin-001',
+                COALESCE(created_at, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+            FROM thermometers",
+            [],
+        )?;
+
+        // 5.5. Extraer calibraciones documentadas reales (solo si last_calibrated_at y certificate no son nulos)
+        tx.execute(
+            "INSERT OR IGNORE INTO calibration_records (
+                id, measurement_point_id, certificate_number, calibration_laboratory,
+                calibrated_at_utc, valid_from_utc, valid_until_utc, applied_offset, expanded_uncertainty,
+                is_currently_active, registered_by_user_id, created_at_utc
+            )
+            SELECT 
+                'cal-init-' || id,
+                id,
+                calibration_certificate,
+                'Laboratorio Metrológico Certificado (Importado 001)',
+                last_calibrated_at,
+                last_calibrated_at,
+                strftime('%Y-%m-%dT%H:%M:%SZ', last_calibrated_at, '+1 year'),
+                COALESCE(calibration_offset, 0.0),
+                0.1,
+                1,
+                'usr-admin-001',
+                COALESCE(created_at, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+            FROM thermometers
+            WHERE last_calibrated_at IS NOT NULL AND calibration_certificate IS NOT NULL",
+            [],
+        )?;
+    }
+
+    // 5.6. Migrar measurement_schedules a schedule_templates
+    if table_exists_tx(&tx, "measurement_schedules")? {
+        tx.execute(
+            "INSERT OR IGNORE INTO schedule_templates (
+                id, measurement_point_id, name, time_start, time_end,
+                grace_period_minutes, days_of_week_mask, applies_on_holidays, is_active,
+                created_by_user_id, created_at_utc
+            )
+            SELECT 
+                id,
+                thermometer_id,
+                name,
+                target_time || ':00',
+                strftime('%H:%M:%S', target_time || ':00', '+1 hour'),
+                COALESCE(tolerance_minutes, 30),
+                COALESCE(active_days_mask, 127),
+                0,
+                1,
+                'usr-admin-001',
+                COALESCE(created_at, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+            FROM measurement_schedules",
+            [],
+        )?;
+    }
+
+    // 5.7. Migrar temperature_records a measurement_readings (con procedencia y preservación de soft delete)
+    if table_exists_tx(&tx, "temperature_records")? {
+        tx.execute(
+            "INSERT OR IGNORE INTO measurement_readings (
+                id, measurement_point_id, obligation_id, reading_origin,
+                taken_at_utc, raw_temperature, applied_offset, final_temperature,
+                calibration_id, calibration_status, temperature_range_id, thermal_evaluation,
+                notes, taken_by_user_id, created_at_utc,
+                legacy_source_id, legacy_is_deleted, legacy_deleted_at_utc, legacy_deleted_by_user_id, legacy_deletion_reason
+            )
+            SELECT 
+                tr.id,
+                tr.thermometer_id,
+                NULL,
+                'LEGACY_IMPORT',
+                tr.recorded_at,
+                tr.measured_temperature,
+                CASE WHEN cal.id IS NOT NULL THEN tr.calibration_applied ELSE NULL END,
+                tr.final_temperature,
+                cal.id,
+                CASE WHEN cal.id IS NOT NULL THEN 'ACTIVE_VALID' ELSE 'UNDOCUMENTED' END,
+                'tr-init-' || tr.thermometer_id,
+                CASE 
+                    WHEN tr.status = 'optimal' THEN 'OPTIMAL'
+                    WHEN tr.status = 'warning' THEN 'WARNING_HIGH'
+                    WHEN tr.status = 'critical' THEN 'CRITICAL_HIGH'
+                    ELSE 'UNRATED'
+                END,
+                tr.notes,
+                tr.user_id,
+                tr.created_at,
+                tr.id,
+                COALESCE(tr.is_deleted, 0),
+                tr.deleted_at,
+                tr.deleted_by_user_id,
+                tr.deletion_reason
+            FROM temperature_records tr
+            LEFT JOIN calibration_records cal ON cal.measurement_point_id = tr.thermometer_id AND cal.is_currently_active = 1",
+            [],
+        )?;
+    }
+
+    // 5.8. Migrar incidencias desde legacy_incidents
+    if table_exists_tx(&tx, "legacy_incidents")? {
+        tx.execute(
+            "INSERT OR IGNORE INTO incidents (
+                id, measurement_point_id, reading_id, incident_type, severity, description,
+                status, reported_by_user_id, reported_at_utc, closed_by_user_id, closed_at_utc, closure_summary
+            )
+            SELECT 
+                id,
+                thermometer_id,
+                temperature_record_id,
+                CASE 
+                    WHEN severity = 'critical' THEN 'THERMAL_DEVIATION_CRITICAL'
+                    ELSE 'THERMAL_DEVIATION_WARNING'
+                END,
+                CASE 
+                    WHEN severity = 'critical' THEN 'CRITICAL'
+                    ELSE 'HIGH'
+                END,
+                title || ': ' || description,
+                CASE 
+                    WHEN status = 'closed' THEN 'CLOSED_VERIFIED'
+                    WHEN status = 'resolved' THEN 'RESOLVED'
+                    WHEN status = 'in_progress' THEN 'INVESTIGATING'
+                    ELSE 'OPEN'
+                END,
+                reported_by_user_id,
+                detected_at,
+                resolved_by_user_id,
+                resolved_at,
+                corrective_action
+            FROM legacy_incidents",
+            [],
+        )?;
+    }
+
+    // 5.9. Migrar monthly_closures a monthly_closure_periods y monthly_closure_versions
+    if table_exists_tx(&tx, "monthly_closures")? {
+        tx.execute(
+            "INSERT OR IGNORE INTO monthly_closure_periods (
+                id, measurement_point_id, year, month, status, current_version_number, created_at_utc
+            )
+            SELECT 
+                'per-' || mc.id || '-' || mp.id,
+                mp.id,
+                mc.year,
+                mc.month,
+                'CLOSED',
+                1,
+                mc.closed_at
+            FROM monthly_closures mc
+            CROSS JOIN measurement_points mp",
+            [],
+        )?;
+
+        tx.execute(
+            "INSERT OR IGNORE INTO monthly_closure_versions (
+                id, period_id, version_number,
+                total_obligations, total_fulfilled_ontime, total_fulfilled_late, total_omitted, total_justified,
+                compliance_percentage, total_thermal_deviations, open_incidents_count,
+                readings_merkle_root_hash, pdf_report_sha256, pdf_attachment_id,
+                closed_by_user_id, closed_at_utc
+            )
+            SELECT 
+                'ver-' || mc.id || '-' || mp.id,
+                'per-' || mc.id || '-' || mp.id,
+                1,
+                mc.total_records,
+                mc.total_records,
+                0,
+                0,
+                0,
+                100.0,
+                0,
+                mc.total_incidents,
+                'legacy_merkle_root_v1',
+                'legacy_pdf_sha256_v1',
+                NULL,
+                mc.closed_by_user_id,
+                mc.closed_at
+            FROM monthly_closures mc
+            CROSS JOIN measurement_points mp",
+            [],
+        )?;
+    }
+
+    // 5.10. Migrar backup_history a backup_records
+    if table_exists_tx(&tx, "backup_history")? {
+        tx.execute(
+            "INSERT OR IGNORE INTO backup_records (
+                id, backup_path, backup_type, sqlite_page_count, checksum_sha256,
+                attachments_count, status, created_by_user_id, created_at_utc
+            )
+            SELECT 
+                id,
+                file_path,
+                CASE 
+                    WHEN backup_type = 'scheduled' THEN 'SNAPSHOT'
+                    WHEN backup_type = 'pre_upgrade' THEN 'PRE_RESTORATION'
+                    ELSE 'FULL_ONLINE'
+                END,
+                CAST(file_size_bytes / 4096 AS INTEGER),
+                checksum_sha256,
+                0,
+                status,
+                COALESCE(created_by_user_id, 'usr-admin-001'),
+                created_at
+            FROM backup_history",
+            [],
+        )?;
+    }
+
+    // 5.11. Asignar alcances operativos iniciales en user_area_scopes
+    tx.execute(
+        "INSERT OR IGNORE INTO user_area_scopes (
+            id, user_id, facility_id, area_id, can_measure, can_justify, can_audit
+        )
+        SELECT 
+            'scope-' || id,
+            id,
+            'SEDE-PRINCIPAL',
+            NULL,
+            1,
+            1,
+            1
+        FROM users",
+        [],
+    )?;
+
+    // 5.12. Migrar audit_logs a audit_trail con encadenamiento criptográfico progresivo
+    migrate_audit_logs_with_chaining(&tx)?;
+
+    // 5.13. Semillar configuraciones de almacenamiento predeterminadas
+    tx.execute(
+        "INSERT OR REPLACE INTO system_settings (key, value, value_type, description, category, updated_at) VALUES
+        ('storage.attachments_dir', '%LOCALAPPDATA%\\com.tempera.control\\tempera\\attachments\\', 'string', 'Directorio de almacenamiento de archivos adjuntos', 'storage', CURRENT_TIMESTAMP),
+        ('storage.backups_dir', '%LOCALAPPDATA%\\com.tempera.control\\tempera\\backups\\', 'string', 'Directorio de almacenamiento de copias de seguridad', 'storage', CURRENT_TIMESTAMP)",
+        [],
+    )?;
+
+    // 6. Bloqueo operativo de tablas legadas para impedir escrituras accidentales
+    lock_legacy_tables_against_writes(&tx)?;
+
+    // 7. Verificaciones de integridad y claves foráneas antes de asentar
+    let fk_violations: i64 = tx.query_row("PRAGMA foreign_key_check", [], |_| Ok(1)).unwrap_or(0);
+    if fk_violations > 0 {
+        return Err(TemperaError::Migration(
+            "Fallo crítico: Violación de claves foráneas detectada durante migración 002".into(),
+        ));
+    }
+
+    let integrity_check: String = tx.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    if integrity_check != "ok" {
+        return Err(TemperaError::Migration(format!(
+            "Fallo de integridad SQLite tras migración 002: {}",
+            integrity_check
+        )));
+    }
+
+    // 8. Registrar versión 2 aplicada formalmente
+    tx.execute(
+        "INSERT INTO schema_migrations (version, name, checksum) VALUES (?1, ?2, ?3)",
+        (2, "002_definitive_model", "definitive_v2_sha256"),
+    )?;
+
+    // 9. Confirmación atómica de la transacción
+    tx.commit()?;
+
+    Ok(())
+}
+
+fn migrate_audit_logs_with_chaining(tx: &rusqlite::Transaction) -> TemperaResult<()> {
+    if !table_exists_tx(tx, "audit_logs")? {
+        return Ok(());
+    }
+
+    struct LegacyAuditLog {
+        id: String,
+        user_id: Option<String>,
+        action: String,
+        entity_type: String,
+        entity_id: Option<String>,
+        old_values: Option<String>,
+        new_values: Option<String>,
+        details: Option<String>,
+        ip_or_machine: Option<String>,
+        created_at: String,
+    }
+
+    let mut stmt = tx.prepare(
+        "SELECT id, user_id, action, entity_type, entity_id, old_values, new_values, details, ip_or_machine, created_at
+         FROM audit_logs ORDER BY created_at ASC, id ASC"
+    )?;
+
+    let logs: Vec<LegacyAuditLog> = stmt
+        .query_map([], |row| {
+            Ok(LegacyAuditLog {
+                id: row.get(0)?,
+                user_id: row.get(1)?,
+                action: row.get(2)?,
+                entity_type: row.get(3)?,
+                entity_id: row.get(4)?,
+                old_values: row.get(5)?,
+                new_values: row.get(6)?,
+                details: row.get(7)?,
+                ip_or_machine: row.get(8)?,
+                created_at: row.get(9)?,
+            })
+        })?
+        .filter_map(|r| r.ok())
+        .collect();
+
+    let mut prev_hash = "0000000000000000000000000000000000000000000000000000000000000000".to_string();
+
+    for log in logs {
+        let canonical_payload = format!(
+            "{{\"action\":\"{}\",\"entity_id\":\"{}\",\"entity_type\":\"{}\",\"id\":\"{}\",\"timestamp_utc\":\"{}\"}}",
+            log.action,
+            log.entity_id.as_deref().unwrap_or(""),
+            log.entity_type,
+            log.id,
+            log.created_at
+        );
+
+        let mut hasher = Sha256::new();
+        hasher.update(prev_hash.as_bytes());
+        hasher.update(canonical_payload.as_bytes());
+        let current_hash = format!("{:x}", hasher.finalize());
+
+        tx.execute(
+            "INSERT INTO audit_trail (
+                id, timestamp_utc, user_id, action, entity_type, entity_id,
+                previous_state_json, new_state_json, reason, ip_address, client_context_json,
+                previous_record_hash, current_record_hash, event_origin
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'LEGACY_IMPORT')",
+            rusqlite::params![
+                log.id,
+                log.created_at,
+                log.user_id,
+                log.action,
+                log.entity_type,
+                log.entity_id.unwrap_or_default(),
+                log.old_values,
+                log.new_values,
+                log.details,
+                log.ip_or_machine,
+                "{\"migrated_from\":\"audit_logs_v1\"}",
+                prev_hash,
+                current_hash,
+            ],
+        )?;
+
+        prev_hash = current_hash;
+    }
+
+    // Registrar evento nativo de culminación de migración 002
+    let migration_event_id = format!("aud-mig002-{}", uuid::Uuid::new_v4());
+    let migration_payload = format!(
+        "{{\"action\":\"MIGRATION_002_EXECUTED\",\"entity_id\":\"v2\",\"entity_type\":\"schema_migrations\",\"id\":\"{}\",\"timestamp_utc\":\"{}\"}}",
+        migration_event_id,
+        chrono::Utc::now().to_rfc3339()
+    );
+    let mut hasher = Sha256::new();
+    hasher.update(prev_hash.as_bytes());
+    hasher.update(migration_payload.as_bytes());
+    let migration_hash = format!("{:x}", hasher.finalize());
+
+    tx.execute(
+        "INSERT INTO audit_trail (
+            id, timestamp_utc, user_id, action, entity_type, entity_id,
+            previous_state_json, new_state_json, reason, ip_address, client_context_json,
+            previous_record_hash, current_record_hash, event_origin
+        ) VALUES (?1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), 'usr-admin-001', 'MIGRATION_002_EXECUTED', 'schema_migrations', 'v2',
+            '{\"schema_version\":1}', '{\"schema_version\":2}', 'Aplicación formal del modelo de datos definitivo de 24 tablas',
+            '127.0.0.1', '{\"app_version\":\"2.0.0\",\"migrator\":\"tempera_engine\"}',
+            ?2, ?3, 'SYSTEM_GENERATED_V2')",
+        rusqlite::params![migration_event_id, prev_hash, migration_hash],
+    )?;
+
+    Ok(())
+}
+
+fn lock_legacy_tables_against_writes(tx: &rusqlite::Transaction) -> TemperaResult<()> {
+    if table_exists_tx(tx, "temperature_records")? {
+        tx.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS trg_legacy_lock_insert_temperature_records
+             BEFORE INSERT ON temperature_records
+             BEGIN
+                 SELECT RAISE(ABORT, 'ERR_LEGACY_READONLY: temperature_records is read-only after migration 002. Use measurement_readings.');
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS trg_legacy_lock_update_temperature_records
+             BEFORE UPDATE ON temperature_records
+             BEGIN
+                 SELECT RAISE(ABORT, 'ERR_LEGACY_READONLY: temperature_records is read-only after migration 002.');
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS trg_legacy_lock_delete_temperature_records
+             BEFORE DELETE ON temperature_records
+             BEGIN
+                 SELECT RAISE(ABORT, 'ERR_LEGACY_READONLY: temperature_records is read-only after migration 002.');
+             END;",
+        )?;
+    }
+
+    if table_exists_tx(tx, "thermometers")? {
+        tx.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS trg_legacy_lock_insert_thermometers
+             BEFORE INSERT ON thermometers
+             BEGIN
+                 SELECT RAISE(ABORT, 'ERR_LEGACY_READONLY: thermometers is read-only after migration 002. Use measurement_points.');
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS trg_legacy_lock_update_thermometers
+             BEFORE UPDATE ON thermometers
+             BEGIN
+                 SELECT RAISE(ABORT, 'ERR_LEGACY_READONLY: thermometers is read-only after migration 002.');
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS trg_legacy_lock_delete_thermometers
+             BEFORE DELETE ON thermometers
+             BEGIN
+                 SELECT RAISE(ABORT, 'ERR_LEGACY_READONLY: thermometers is read-only after migration 002.');
+             END;",
+        )?;
+    }
+
+    if table_exists_tx(tx, "measurement_schedules")? {
+        tx.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS trg_legacy_lock_insert_schedules
+             BEFORE INSERT ON measurement_schedules
+             BEGIN
+                 SELECT RAISE(ABORT, 'ERR_LEGACY_READONLY: measurement_schedules is read-only after migration 002. Use schedule_templates.');
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS trg_legacy_lock_update_schedules
+             BEFORE UPDATE ON measurement_schedules
+             BEGIN
+                 SELECT RAISE(ABORT, 'ERR_LEGACY_READONLY: measurement_schedules is read-only after migration 002.');
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS trg_legacy_lock_delete_schedules
+             BEFORE DELETE ON measurement_schedules
+             BEGIN
+                 SELECT RAISE(ABORT, 'ERR_LEGACY_READONLY: measurement_schedules is read-only after migration 002.');
+             END;",
+        )?;
+    }
+
+    if table_exists_tx(tx, "monthly_closures")? {
+        tx.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS trg_legacy_lock_insert_closures
+             BEFORE INSERT ON monthly_closures
+             BEGIN
+                 SELECT RAISE(ABORT, 'ERR_LEGACY_READONLY: monthly_closures is read-only after migration 002. Use monthly_closure_periods.');
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS trg_legacy_lock_update_closures
+             BEFORE UPDATE ON monthly_closures
+             BEGIN
+                 SELECT RAISE(ABORT, 'ERR_LEGACY_READONLY: monthly_closures is read-only after migration 002.');
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS trg_legacy_lock_delete_closures
+             BEFORE DELETE ON monthly_closures
+             BEGIN
+                 SELECT RAISE(ABORT, 'ERR_LEGACY_READONLY: monthly_closures is read-only after migration 002.');
+             END;",
+        )?;
+    }
+
+    if table_exists_tx(tx, "backup_history")? {
+        tx.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS trg_legacy_lock_insert_backup_history
+             BEFORE INSERT ON backup_history
+             BEGIN
+                 SELECT RAISE(ABORT, 'ERR_LEGACY_READONLY: backup_history is read-only after migration 002. Use backup_records.');
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS trg_legacy_lock_update_backup_history
+             BEFORE UPDATE ON backup_history
+             BEGIN
+                 SELECT RAISE(ABORT, 'ERR_LEGACY_READONLY: backup_history is read-only after migration 002.');
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS trg_legacy_lock_delete_backup_history
+             BEFORE DELETE ON backup_history
+             BEGIN
+                 SELECT RAISE(ABORT, 'ERR_LEGACY_READONLY: backup_history is read-only after migration 002.');
+             END;",
+        )?;
+    }
+
+    if table_exists_tx(tx, "legacy_incidents")? {
+        tx.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS trg_legacy_lock_insert_legacy_incidents
+             BEFORE INSERT ON legacy_incidents
+             BEGIN
+                 SELECT RAISE(ABORT, 'ERR_LEGACY_READONLY: legacy_incidents is read-only after migration 002. Use incidents.');
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS trg_legacy_lock_update_legacy_incidents
+             BEFORE UPDATE ON legacy_incidents
+             BEGIN
+                 SELECT RAISE(ABORT, 'ERR_LEGACY_READONLY: legacy_incidents is read-only after migration 002.');
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS trg_legacy_lock_delete_legacy_incidents
+             BEFORE DELETE ON legacy_incidents
+             BEGIN
+                 SELECT RAISE(ABORT, 'ERR_LEGACY_READONLY: legacy_incidents is read-only after migration 002.');
+             END;",
+        )?;
+    }
+
+    Ok(())
+}
+
+fn table_exists(conn: &Connection, table_name: &str) -> TemperaResult<bool> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        [table_name],
+        |r| r.get(0),
+    )?;
+    Ok(count > 0)
+}
+
+fn table_exists_tx(tx: &rusqlite::Transaction, table_name: &str) -> TemperaResult<bool> {
+    let count: i64 = tx.query_row(
+        "SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        [table_name],
+        |r| r.get(0),
+    )?;
+    Ok(count > 0)
+}
+
+fn column_exists(conn: &Connection, table_name: &str, column_name: &str) -> TemperaResult<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({})", table_name))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let col: String = row.get(1)?;
+        if col.eq_ignore_ascii_case(column_name) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn column_exists_tx(tx: &rusqlite::Transaction, table_name: &str, column_name: &str) -> TemperaResult<bool> {
+    let mut stmt = tx.prepare(&format!("PRAGMA table_info({})", table_name))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let col: String = row.get(1)?;
+        if col.eq_ignore_ascii_case(column_name) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }

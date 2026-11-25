@@ -141,22 +141,27 @@ mod tests {
         let db_file = test_dir.join("tempera_lifecycle.db");
         let backup_dir = test_dir.join("backups");
 
-        // 1. Escritura inicial en disco con WAL activo
+        // 1. Escritura inicial en disco con WAL activo (escribiendo en la tabla operativa measurement_readings del modelo 002)
         {
             let db = DbState::new_at_path(db_file.clone(), backup_dir.clone())
                 .expect("Error al inicializar DbState en disco temporal");
 
             let res = db.with_write_conn(|conn| {
                 conn.execute(
-                    "INSERT INTO temperature_records (
-                        id, thermometer_id, user_id, measured_temperature, calibration_applied,
-                        final_temperature, status, recorded_at, measurement_type, notes
-                    ) VALUES (?1, 'th-sensor-sup-01', 'usr-admin-001', 4.8, 0.0, 4.8, 'optimal', '2026-11-24T21:00:00Z', 'manual', 'Registro Ciclo Normal')",
+                    "INSERT INTO measurement_readings (
+                        id, measurement_point_id, obligation_id, reading_origin, taken_at_utc,
+                        raw_temperature, applied_offset, final_temperature, calibration_status,
+                        thermal_evaluation, notes, taken_by_user_id
+                    ) VALUES (
+                        ?1, 'th-sensor-sup-01', NULL, 'EXTRAORDINARY', '2026-11-24T21:00:00Z',
+                        4.8, 0.0, 4.8, 'UNDOCUMENTED',
+                        'OPTIMAL', 'Registro Ciclo Normal', 'usr-admin-001'
+                    )",
                     ["rec-test-normal-001"],
                 )?;
                 Ok(())
             });
-            assert!(res.is_ok(), "La escritura en estado activo debe completarse");
+            assert!(res.is_ok(), "La escritura en estado activo debe completarse: {:?}", res.err());
 
             // Cierre normal
             let shutdown_rep = db.safe_shutdown();
@@ -176,7 +181,7 @@ mod tests {
                 assert_eq!(integrity, "ok", "PRAGMA integrity_check debe ser 'ok' tras reapertura");
 
                 let (temp, notes): (f64, Option<String>) = conn.query_row(
-                    "SELECT final_temperature, notes FROM temperature_records WHERE id = 'rec-test-normal-001'",
+                    "SELECT final_temperature, notes FROM measurement_readings WHERE id = 'rec-test-normal-001'",
                     [],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
