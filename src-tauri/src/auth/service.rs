@@ -4,13 +4,13 @@
 // Reglas institucionales (docs/AUTH_SECURITY_DESIGN_001.md Sección 5):
 // - Umbral de fuerza bruta: Máximo 5 intentos fallidos consecutivos.
 // - Ventana de bloqueo: 15 minutos en UTC.
-// - Atomicidad: Transacciones inmediatas SQLite para prevenir condiciones de carrera.
+// - Atomicidad: Transacciones inmediatas SQLite con reintentos para mitigar contención.
 // - Protección de timing: Verificación dummy para usuarios inexistentes, inactivos
 //   o en cuarentena.
 // - Cuentas en cuarentena o inactivas: Rechazadas invariablemente sin revelar su condición.
 // ==============================================================================
 
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection};
 use chrono::{DateTime, Utc};
 use crate::error::{TemperaError, TemperaResult};
 use super::crypto::{self, RawPassword};
@@ -23,6 +23,55 @@ pub const MAX_FAILED_ATTEMPTS: i64 = 5;
 /// Duración del bloqueo temporal en minutos.
 pub const LOCKOUT_MINUTES: i64 = 15;
 
+/// Transacción exclusiva SQLite con reintentos para mitigar contención y rollback automático por RAII.
+struct ImmediateTx<'a> {
+    conn: &'a mut Connection,
+    committed: bool,
+}
+
+impl<'a> ImmediateTx<'a> {
+    fn begin(conn: &'a mut Connection) -> TemperaResult<Self> {
+        let max_retries = 30;
+        for attempt in 0..max_retries {
+            match conn.execute("BEGIN IMMEDIATE", []) {
+                Ok(_) => return Ok(Self { conn, committed: false }),
+                Err(rusqlite::Error::SqliteFailure(err, msg)) if err.code == rusqlite::ffi::ErrorCode::DatabaseBusy => {
+                    if attempt == max_retries - 1 {
+                        return Err(TemperaError::Database(rusqlite::Error::SqliteFailure(err, msg)));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15 + (attempt * 10)));
+                }
+                Err(e) => return Err(TemperaError::Database(e)),
+            }
+        }
+        Err(TemperaError::Database(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            Some("Timeout al adquirir bloqueo exclusivo SQLite".into()),
+        )))
+    }
+
+    fn commit(mut self) -> TemperaResult<()> {
+        self.conn.execute("COMMIT", []).map_err(TemperaError::Database)?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl<'a> Drop for ImmediateTx<'a> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.conn.execute("ROLLBACK", []);
+        }
+    }
+}
+
+impl<'a> std::ops::Deref for ImmediateTx<'a> {
+    type Target = Connection;
+    fn deref(&self) -> &Self::Target {
+        self.conn
+    }
+}
+
 /// Verifica de forma atómica y segura las credenciales de un usuario.
 /// Aplica mitigación de timing attacks mediante ejecución de hash dummy y garantiza
 /// actualización serializada de contadores de fallo y bloqueos temporales.
@@ -31,11 +80,8 @@ pub fn verify_user_credentials(
     username: &str,
     candidate_password: &RawPassword,
 ) -> TemperaResult<AuthenticationResult> {
-    // 1. Iniciar transacción inmediata SQLite para garantizar exclusividad y evitar carreras
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
-    // 2. Buscar al usuario por username
-    let user_row: Option<(String, String, String, Option<String>, String, String, i64, i64, i64, Option<String>)> = tx
+    // 1. Buscar al usuario por username mediante lectura directa (WAL no bloquea)
+    let user_row: Option<(String, String, String, Option<String>, String, String, i64, i64, i64, Option<String>)> = conn
         .query_row(
             "SELECT id, username, full_name, email, password_hash, role, is_active, must_change_password, failed_login_attempts, locked_until_utc 
              FROM users 
@@ -62,7 +108,7 @@ pub fn verify_user_credentials(
             err => Err(TemperaError::Database(err)),
         })?;
 
-    // 3. Caso: Usuario inexistente en el sistema
+    // 2. Caso: Usuario inexistente en el sistema
     let (
         user_id,
         user_name,
@@ -72,22 +118,21 @@ pub fn verify_user_credentials(
         role,
         is_active,
         must_change_password,
-        failed_attempts,
+        _failed_attempts,
         locked_until_utc,
     ) = match user_row {
         Some(data) => data,
         None => {
             // Mitigación de timing attack: ejecutar cálculo dummy idéntico en CPU
             crypto::verify_dummy(candidate_password.as_str());
-            tx.commit()?;
             return Ok(AuthenticationResult::Failure(
                 AuthenticationFailureReason::InvalidCredentials,
             ));
         }
     };
 
-    // 4. Caso: Cuenta en cuarentena administrativa (historical_unresolved_accounts o rol no resuelto)
-    let in_quarantine: bool = tx
+    // 3. Caso: Cuenta en cuarentena administrativa (historical_unresolved_accounts o rol no resuelto)
+    let in_quarantine: bool = conn
         .query_row(
             "SELECT COUNT(1) FROM historical_unresolved_accounts WHERE user_id = ?1",
             params![user_id],
@@ -99,7 +144,6 @@ pub fn verify_user_credentials(
 
     if in_quarantine {
         crypto::verify_dummy(candidate_password.as_str());
-        tx.commit()?;
         return Ok(AuthenticationResult::Failure(
             AuthenticationFailureReason::AccountQuarantined {
                 reason: "Cuenta en cuarentena administrativa preventiva.".into(),
@@ -107,16 +151,15 @@ pub fn verify_user_credentials(
         ));
     }
 
-    // 5. Caso: Cuenta inactiva (baja lógica is_active = 0)
+    // 4. Caso: Cuenta inactiva (baja lógica is_active = 0)
     if is_active == 0 {
         crypto::verify_dummy(candidate_password.as_str());
-        tx.commit()?;
         return Ok(AuthenticationResult::Failure(
             AuthenticationFailureReason::AccountInactive,
         ));
     }
 
-    // 6. Caso: Verificación de bloqueo temporal vigente (locked_until_utc)
+    // 5. Caso: Verificación de bloqueo temporal vigente (locked_until_utc)
     let now_utc = Utc::now();
     if let Some(ref lock_str) = locked_until_utc {
         if let Ok(lock_time) = DateTime::parse_from_rfc3339(lock_str) {
@@ -126,7 +169,6 @@ pub fn verify_user_credentials(
                 crypto::verify_dummy(candidate_password.as_str());
                 let remaining_secs = (lock_time_utc - now_utc).num_seconds();
                 let remaining_minutes = (remaining_secs + 59) / 60;
-                tx.commit()?;
                 return Ok(AuthenticationResult::Failure(
                     AuthenticationFailureReason::AccountLocked {
                         locked_until_utc: lock_str.clone(),
@@ -137,40 +179,47 @@ pub fn verify_user_credentials(
         }
     }
 
-    // 7. Validar si el hash almacenado es un hash Argon2id válido
+    // 6. Validar si el hash almacenado es un hash Argon2id válido
     if !stored_hash.starts_with("$argon2id$") {
         // Hash heredado placeholder, sha256 antiguo o valor no inicializado
         crypto::verify_dummy(candidate_password.as_str());
-        // Registrar intento fallido
-        register_failed_attempt_tx(&tx, &user_id, failed_attempts)?;
+        let tx = ImmediateTx::begin(conn)?;
+        let _ = register_failed_attempt_tx(&tx, &user_id)?;
         tx.commit()?;
         return Ok(AuthenticationResult::Failure(
             AuthenticationFailureReason::UninitializedPassword,
         ));
     }
 
-    // 8. Verificación criptográfica con Argon2id
+    // 7. Verificación criptográfica con Argon2id (se ejecuta FUERA de transacciones de escritura SQLite)
     let password_matches = match crypto::verify_password(candidate_password.as_str(), &stored_hash) {
         Ok(matches) => matches,
-        Err(_) => {
-            // Hash corrupto: tratar como fallo
+        Err(TemperaError::Validation(_)) => {
+            // Hash corrupto o formato inválido en base de datos: tratar como credencial inválida
             crypto::verify_dummy(candidate_password.as_str());
-            register_failed_attempt_tx(&tx, &user_id, failed_attempts)?;
+            let tx = ImmediateTx::begin(conn)?;
+            let _ = register_failed_attempt_tx(&tx, &user_id)?;
             tx.commit()?;
             return Ok(AuthenticationResult::Failure(
                 AuthenticationFailureReason::InvalidCredentials,
             ));
         }
+        Err(err) => {
+            // Error a nivel de sistema (ej. saturación extrema de recursos criptográficos): fail-closed
+            return Err(err);
+        }
     };
 
-    // 9. Si la contraseña no coincide: registrar fallo de forma atómica y evaluar bloqueo
+    // 8. Si la contraseña no coincide: registrar fallo de forma atómica y evaluar bloqueo
     if !password_matches {
-        let failure_reason = register_failed_attempt_tx(&tx, &user_id, failed_attempts)?;
+        let tx = ImmediateTx::begin(conn)?;
+        let failure_reason = register_failed_attempt_tx(&tx, &user_id)?;
         tx.commit()?;
         return Ok(AuthenticationResult::Failure(failure_reason));
     }
 
-    // 10. Autenticación exitosa: resetear contadores de fallo y limpiar bloqueo
+    // 9. Autenticación exitosa: resetear contadores de fallo y limpiar bloqueo
+    let tx = ImmediateTx::begin(conn)?;
     tx.execute(
         "UPDATE users 
          SET failed_login_attempts = 0,
@@ -180,7 +229,7 @@ pub fn verify_user_credentials(
         params![user_id],
     )?;
 
-    // 11. Evaluar si se requiere rehash dinámico transparente por actualización de parámetros
+    // 10. Evaluar si se requiere rehash dinámico transparente por actualización de parámetros
     if crypto::needs_rehash(&stored_hash) {
         if let Ok(new_phc) = crypto::hash_password(candidate_password.as_str()) {
             let _ = tx.execute(
@@ -208,21 +257,28 @@ pub fn verify_user_credentials(
 
 /// Incrementa de forma atómica el contador de intentos fallidos y aplica bloqueo si se alcanza el umbral.
 fn register_failed_attempt_tx(
-    tx: &rusqlite::Transaction,
+    conn: &Connection,
     user_id: &str,
-    current_failed_attempts: i64,
 ) -> TemperaResult<AuthenticationFailureReason> {
-    let new_attempts = current_failed_attempts + 1;
+    // Consultar el contador actual de forma exclusiva dentro de la transacción inmediata
+    let current_attempts: i64 = conn.query_row(
+        "SELECT failed_login_attempts FROM users WHERE id = ?1",
+        params![user_id],
+        |r| r.get(0),
+    )?;
+
+    let new_attempts = current_attempts + 1;
+    let now_utc = Utc::now();
 
     if new_attempts >= MAX_FAILED_ATTEMPTS {
         // Bloquear por 15 minutos en UTC
-        let lock_until = Utc::now() + chrono::Duration::minutes(LOCKOUT_MINUTES);
+        let lock_until = now_utc + chrono::Duration::minutes(LOCKOUT_MINUTES);
         let lock_until_str = lock_until.format("%Y-%m-%dT%H:%M:%SZ").to_string();
 
-        tx.execute(
+        conn.execute(
             "UPDATE users 
              SET failed_login_attempts = ?1,
-                 locked_until_utc = ?2,
+                 locked_until_utc = COALESCE(locked_until_utc, ?2),
                  updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
              WHERE id = ?3",
             params![new_attempts, lock_until_str, user_id],
@@ -233,7 +289,7 @@ fn register_failed_attempt_tx(
             remaining_minutes: LOCKOUT_MINUTES,
         })
     } else {
-        tx.execute(
+        conn.execute(
             "UPDATE users 
              SET failed_login_attempts = ?1,
                  updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
@@ -246,12 +302,29 @@ fn register_failed_attempt_tx(
 }
 
 /// Restablece la contraseña de un usuario generando un hash Argon2id nuevo y reiniciando bloqueos.
+/// Función interna para uso de servicios de Rust. Rechaza expresamente cuentas en cuarentena.
 pub fn reset_user_password(
     conn: &mut Connection,
     user_id: &str,
     new_password: &RawPassword,
     must_change: bool,
 ) -> TemperaResult<()> {
+    // Prohibir terminantemente resetear credenciales de cuentas en cuarentena
+    let in_quarantine: bool = conn
+        .query_row(
+            "SELECT COUNT(1) FROM historical_unresolved_accounts WHERE user_id = ?1",
+            params![user_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|c| c > 0)
+        .unwrap_or(false);
+
+    if in_quarantine {
+        return Err(TemperaError::Validation(
+            "Operación rechazada: Las cuentas en cuarentena administrativa no pueden reactivarse ni resetear credenciales sin un proceso formal de resolución de rol.".into(),
+        ));
+    }
+
     let phc_hash = crypto::hash_password(new_password.as_str())?;
     let now_str = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
 
@@ -275,7 +348,24 @@ pub fn reset_user_password(
 }
 
 /// Desbloquea administrativamente una cuenta bloqueada reseteando el contador y la fecha límite.
+/// Función interna para uso de servicios de Rust. Rechaza expresamente cuentas en cuarentena.
 pub fn unlock_user_account(conn: &mut Connection, user_id: &str) -> TemperaResult<()> {
+    // Prohibir terminantemente desbloquear cuentas en cuarentena
+    let in_quarantine: bool = conn
+        .query_row(
+            "SELECT COUNT(1) FROM historical_unresolved_accounts WHERE user_id = ?1",
+            params![user_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|c| c > 0)
+        .unwrap_or(false);
+
+    if in_quarantine {
+        return Err(TemperaError::Validation(
+            "Operación rechazada: Las cuentas en cuarentena administrativa no pueden desbloquearse sin resolución previa de rol.".into(),
+        ));
+    }
+
     let now_str = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
 
     let rows_affected = conn.execute(

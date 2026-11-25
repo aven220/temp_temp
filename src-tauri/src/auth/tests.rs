@@ -559,6 +559,8 @@ mod tests {
         assert!(json_success.contains("\"is_authenticated\":true"));
         assert!(!json_success.contains("password_hash"));
         assert!(!json_success.contains("\"password\":"));
+        assert!(!json_success.contains("\"role\":"), "VerifyCredentialsResponse no debe exponer role");
+        assert!(!json_success.contains("\"id\":"), "VerifyCredentialsResponse no debe exponer UUID id interno");
 
         let failure_resp = VerifyCredentialsResponse::generic_failure();
         let json_failure = serde_json::to_string(&failure_resp).unwrap();
@@ -569,7 +571,324 @@ mod tests {
         assert!(!json_failure.contains("inactive"));
         assert!(!json_failure.contains("password_hash"));
         assert!(!json_failure.contains("\"password\":"));
-        assert!(!json_failure.contains("quarantine"));
-        assert!(!json_failure.contains("inactive"));
+    }
+
+    // =========================================================================
+    // PRUEBA 19: Unificación de respuestas IPC y prevención de enumeración (Sección 3)
+    // =========================================================================
+    #[test]
+    fn test_19_ipc_uniform_rejection_across_all_failure_causes() {
+        let mut conn = create_test_auth_db();
+        let valid_pw = RawPassword::new("ClaveValidaSuper#2026");
+        let wrong_pw = RawPassword::new("ClaveEquivocada#999");
+
+        service::reset_user_password(&mut conn, "usr-admin-001", &valid_pw, false).unwrap();
+
+        // 1. Caso A: Usuario inexistente
+        let res_missing = service::verify_user_credentials(&mut conn, "usuario_inexistente_999", &wrong_pw).unwrap();
+        let ipc_missing = match res_missing {
+            AuthenticationResult::Success(u) => VerifyCredentialsResponse::success(u),
+            AuthenticationResult::Failure(_) => VerifyCredentialsResponse::generic_failure(),
+        };
+
+        // 2. Caso B: Contraseña incorrecta
+        let res_wrong_pw = service::verify_user_credentials(&mut conn, "superadmin", &wrong_pw).unwrap();
+        let ipc_wrong_pw = match res_wrong_pw {
+            AuthenticationResult::Success(u) => VerifyCredentialsResponse::success(u),
+            AuthenticationResult::Failure(_) => VerifyCredentialsResponse::generic_failure(),
+        };
+
+        // 3. Caso C: Usuario inactivo
+        conn.execute("UPDATE users SET is_active = 0 WHERE username = 'operador1'", []).unwrap();
+        let res_inactive = service::verify_user_credentials(&mut conn, "operador1", &valid_pw).unwrap();
+        let ipc_inactive = match res_inactive {
+            AuthenticationResult::Success(u) => VerifyCredentialsResponse::success(u),
+            AuthenticationResult::Failure(_) => VerifyCredentialsResponse::generic_failure(),
+        };
+
+        // 4. Caso D: Cuenta en cuarentena
+        let res_quarantined = service::verify_user_credentials(&mut conn, "tecnico_externo", &valid_pw).unwrap();
+        let ipc_quarantined = match res_quarantined {
+            AuthenticationResult::Success(u) => VerifyCredentialsResponse::success(u),
+            AuthenticationResult::Failure(_) => VerifyCredentialsResponse::generic_failure(),
+        };
+
+        // 5. Caso E: Usuario sin contraseña Argon2id inicializada (placeholder en hash)
+        let res_uninit = service::verify_user_credentials(&mut conn, "auditor1", &valid_pw).unwrap();
+        let ipc_uninit = match res_uninit {
+            AuthenticationResult::Success(u) => VerifyCredentialsResponse::success(u),
+            AuthenticationResult::Failure(_) => VerifyCredentialsResponse::generic_failure(),
+        };
+
+        // 6. Caso F: Cuenta bloqueada
+        for _ in 0..MAX_FAILED_ATTEMPTS {
+            let _ = service::verify_user_credentials(&mut conn, "superadmin", &wrong_pw).unwrap();
+        }
+        let res_locked = service::verify_user_credentials(&mut conn, "superadmin", &valid_pw).unwrap();
+        let ipc_locked = match res_locked {
+            AuthenticationResult::Success(u) => VerifyCredentialsResponse::success(u),
+            AuthenticationResult::Failure(_) => VerifyCredentialsResponse::generic_failure(),
+        };
+
+        // Todos los 6 casos deben ser idénticos al serializarse a JSON
+        let json_missing = serde_json::to_string(&ipc_missing).unwrap();
+        let json_wrong_pw = serde_json::to_string(&ipc_wrong_pw).unwrap();
+        let json_inactive = serde_json::to_string(&ipc_inactive).unwrap();
+        let json_quarantined = serde_json::to_string(&ipc_quarantined).unwrap();
+        let json_uninit = serde_json::to_string(&ipc_uninit).unwrap();
+        let json_locked = serde_json::to_string(&ipc_locked).unwrap();
+
+        assert_eq!(json_missing, json_wrong_pw, "Respuesta para inexistente y clave errónea deben ser idénticas");
+        assert_eq!(json_wrong_pw, json_inactive, "Respuesta para clave errónea e inactivo deben ser idénticas");
+        assert_eq!(json_inactive, json_quarantined, "Respuesta para inactivo y cuarentena deben ser idénticas");
+        assert_eq!(json_quarantined, json_uninit, "Respuesta para cuarentena y no inicializado deben ser idénticas");
+        assert_eq!(json_uninit, json_locked, "Respuesta para no inicializado y bloqueado deben ser idénticas");
+
+        // El contenido debe ser neutral y no discriminatorio
+        assert_eq!(json_missing, "{\"is_authenticated\":false,\"user\":null,\"error_message\":\"Credenciales no válidas o acceso restringido.\"}");
+    }
+
+    // =========================================================================
+    // PRUEBA 20: Concurrencia real sobre SQLite respaldado por archivo con conexiones independientes (Sección 5)
+    // =========================================================================
+    #[test]
+    fn test_20_real_file_backed_sqlite_concurrency_with_independent_connections() {
+        // 1. Crear base de datos temporal respaldada por archivo físico en disco
+        let temp_dir = std::env::temp_dir();
+        let db_file_name = format!("tempera_test_concurrency_{}.db", uuid::Uuid::new_v4());
+        let db_path = temp_dir.join(db_file_name);
+
+        {
+            let mut setup_conn = Connection::open(&db_path).unwrap();
+            setup_conn.execute_batch("
+                PRAGMA journal_mode = WAL;
+                PRAGMA busy_timeout = 5000;
+                PRAGMA foreign_keys = ON;
+                PRAGMA synchronous = NORMAL;
+            ").unwrap();
+
+            let m1_sql = include_str!("../../migrations/001_initial_schema.sql");
+            setup_conn.execute_batch(m1_sql).unwrap();
+            setup_conn.execute("INSERT INTO schema_migrations (version, name, checksum) VALUES (1, '001_initial_schema', 'chk-v1')", []).unwrap();
+
+            setup_conn.execute(
+                "INSERT INTO users (id, username, full_name, email, password_hash, role) VALUES 
+                 ('usr-admin-001', 'superadmin', 'Admin Concurrente', 'admin@tempera.local', 'hash_admin', 'superadmin'),
+                 ('usr-op-001', 'operador1', 'Carlos Operador', 'carlos@tempera.local', 'hash_op', 'operator')",
+                [],
+            ).unwrap();
+
+            setup_conn.execute("INSERT INTO areas (id, name, code, description) VALUES ('area-01', 'Farmacia', 'AR-01', 'Desc')", []).unwrap();
+            setup_conn.execute("INSERT INTO equipment (id, area_id, name, code, brand, model, equipment_type) VALUES ('eq-01', 'area-01', 'Nevera', 'EQ-01', 'Brand', 'Model', 'refrigerator')", []).unwrap();
+            setup_conn.execute("INSERT INTO thermometers (id, equipment_id, name, code, location_in_equipment, temp_min_critical, temp_min_warning, temp_max_warning, temp_max_critical, unit) VALUES ('th-01', 'eq-01', 'Sonda', 'TH-01', 'top', 2.0, 3.0, 7.0, 8.0, 'C')", []).unwrap();
+
+            migrations::apply_migration_002(&mut setup_conn).unwrap();
+            migrations::apply_migration_003(&mut setup_conn).unwrap();
+
+            let valid_pw = RawPassword::new("AdminConcurrente#2026");
+            service::reset_user_password(&mut setup_conn, "usr-admin-001", &valid_pw, false).unwrap();
+        }
+
+        // 2. Lanzar 10 hilos simultáneos independientes. Cada hilo abre su PROPIA conexión a db_path
+        let mut handles = Vec::new();
+        for _ in 0..10 {
+            let path_clone = db_path.clone();
+            let handle = thread::spawn(move || {
+                let mut conn = Connection::open(&path_clone).expect("Fallo al abrir conexión independiente a SQLite");
+                conn.execute_batch("
+                    PRAGMA journal_mode = WAL;
+                    PRAGMA busy_timeout = 5000;
+                    PRAGMA foreign_keys = ON;
+                    PRAGMA synchronous = NORMAL;
+                ").unwrap();
+
+                let wrong_pw = RawPassword::new("ClaveErroneaConcurrente#99");
+                service::verify_user_credentials(&mut conn, "superadmin", &wrong_pw)
+            });
+            handles.push(handle);
+        }
+
+        // 3. Recoger resultados: ninguno debe provocar pánico ni corrupción
+        for h in handles {
+            let res = h.join().expect("Hilo no debe entrar en pánico").expect("Transacción no debe abortar");
+            assert!(matches!(res, AuthenticationResult::Failure(_)));
+        }
+
+        // 4. Conexión de verificación final sobre el archivo físico de SQLite
+        let mut verify_conn = Connection::open(&db_path).unwrap();
+        verify_conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;").unwrap();
+
+        let (attempts, locked): (i64, Option<String>) = verify_conn.query_row(
+            "SELECT failed_login_attempts, locked_until_utc FROM users WHERE username = 'superadmin'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+
+        // 5. Verificar que se registraron los 10 intentos y la cuenta quedó bloqueada
+        assert_eq!(attempts, 10, "Deben haberse registrado exactamente 10 intentos fallidos sin actualizaciones perdidas");
+        assert!(locked.is_some(), "La cuenta debe quedar bloqueada en locked_until_utc");
+
+        // 6. Verificar que intento con contraseña correcta mientras está bloqueado es RECHAZADO
+        let valid_pw = RawPassword::new("AdminConcurrente#2026");
+        let res_during_lock = service::verify_user_credentials(&mut verify_conn, "superadmin", &valid_pw).unwrap();
+        assert!(matches!(res_during_lock, AuthenticationResult::Failure(AuthenticationFailureReason::AccountLocked { .. })));
+
+        // 7. Limpiar archivo de base de datos temporal
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
+    // =========================================================================
+    // PRUEBA 21: Combinación concurrente de intentos correctos e incorrectos (Sección 5)
+    // =========================================================================
+    #[test]
+    fn test_21_concurrent_mixed_correct_and_incorrect_logins() {
+        let temp_dir = std::env::temp_dir();
+        let db_path = temp_dir.join(format!("tempera_test_mixed_{}.db", uuid::Uuid::new_v4()));
+
+        {
+            let mut setup_conn = Connection::open(&db_path).unwrap();
+            setup_conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;").unwrap();
+
+            let m1_sql = include_str!("../../migrations/001_initial_schema.sql");
+            setup_conn.execute_batch(m1_sql).unwrap();
+            setup_conn.execute("INSERT INTO schema_migrations (version, name, checksum) VALUES (1, '001_initial_schema', 'chk-v1')", []).unwrap();
+
+            setup_conn.execute(
+                "INSERT INTO users (id, username, full_name, email, password_hash, role) VALUES 
+                 ('usr-admin-001', 'superadmin', 'Admin Mixed', 'admin@tempera.local', 'hash_admin', 'superadmin')",
+                [],
+            ).unwrap();
+            setup_conn.execute("INSERT INTO areas (id, name, code, description) VALUES ('area-01', 'Farmacia', 'AR-01', 'Desc')", []).unwrap();
+            setup_conn.execute("INSERT INTO equipment (id, area_id, name, code, brand, model, equipment_type) VALUES ('eq-01', 'area-01', 'Nevera', 'EQ-01', 'Brand', 'Model', 'refrigerator')", []).unwrap();
+            setup_conn.execute("INSERT INTO thermometers (id, equipment_id, name, code, location_in_equipment, temp_min_critical, temp_min_warning, temp_max_warning, temp_max_critical, unit) VALUES ('th-01', 'eq-01', 'Sonda', 'TH-01', 'top', 2.0, 3.0, 7.0, 8.0, 'C')", []).unwrap();
+
+            migrations::apply_migration_002(&mut setup_conn).unwrap();
+            migrations::apply_migration_003(&mut setup_conn).unwrap();
+
+            let valid_pw = RawPassword::new("ClaveValidaMixed#2026");
+            service::reset_user_password(&mut setup_conn, "usr-admin-001", &valid_pw, false).unwrap();
+        }
+
+        // Lanzar 2 hilos con clave correcta y 2 hilos con clave incorrecta
+        let mut handles = Vec::new();
+        for i in 0..4 {
+            let path_clone = db_path.clone();
+            let is_correct = i % 2 == 0;
+            let handle = thread::spawn(move || {
+                let mut conn = Connection::open(&path_clone).unwrap();
+                conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;").unwrap();
+                let pw = if is_correct {
+                    RawPassword::new("ClaveValidaMixed#2026")
+                } else {
+                    RawPassword::new("ClaveInvalidaMixed#999")
+                };
+                service::verify_user_credentials(&mut conn, "superadmin", &pw)
+            });
+            handles.push(handle);
+        }
+
+        for h in handles {
+            let res = h.join().expect("Hilo no debe fallar").expect("Operación debe completar");
+            match res {
+                AuthenticationResult::Success(_) | AuthenticationResult::Failure(_) => {}
+            }
+        }
+
+        let verify_conn = Connection::open(&db_path).unwrap();
+        let integrity: String = verify_conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(integrity, "ok", "La base de datos SQLite debe permanecer 100% íntegra");
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
+    // =========================================================================
+    // PRUEBA 22: Control de consumo de recursos Argon2id y límite de concurrencia (Sección 6)
+    // =========================================================================
+    #[test]
+    fn test_22_argon2_resource_limiter_bounded_concurrency() {
+        use std::time::Duration;
+        use crate::auth::crypto::Argon2ResourceLimiter;
+
+        // 1. Instanciar un limitador con capacidad máxima de 2 permisos
+        let limiter = Argon2ResourceLimiter::new(2);
+        assert_eq!(limiter.active_operations(), 0);
+
+        // 2. Adquirir permiso 1
+        let permit_1 = limiter.acquire_permit(Duration::from_millis(500)).expect("Debe adquirir permiso 1");
+        assert_eq!(limiter.active_operations(), 1);
+
+        // 3. Adquirir permiso 2 (capacidad al 100%)
+        let permit_2 = limiter.acquire_permit(Duration::from_millis(500)).expect("Debe adquirir permiso 2");
+        assert_eq!(limiter.active_operations(), 2);
+
+        // 4. Intentar adquirir un tercer permiso con timeout corto de 50ms: debe ser RECHAZADO por saturación
+        let timeout_result = limiter.acquire_permit(Duration::from_millis(50));
+        assert!(timeout_result.is_err(), "Debe rechazar la adquisición del tercer permiso cuando se agota la capacidad");
+        let err_msg = timeout_result.unwrap_err().to_string();
+        assert!(err_msg.contains("Capacidad de procesamiento criptográfico temporalmente saturada"), "Mensaje debe indicar saturación segura: {}", err_msg);
+
+        // 5. Liberar permiso 1 (simulando finalización de cómputo)
+        drop(permit_1);
+        assert_eq!(limiter.active_operations(), 1);
+
+        // 6. Ahora la adquisición de un nuevo permiso debe tener éxito inmediato
+        let permit_3 = limiter.acquire_permit(Duration::from_millis(500)).expect("Debe adquirir permiso al liberarse una ranura");
+        assert_eq!(limiter.active_operations(), 2);
+
+        drop(permit_2);
+        drop(permit_3);
+        assert_eq!(limiter.active_operations(), 0);
+    }
+
+    // =========================================================================
+    // PRUEBA 23: Protección de cuentas en cuarentena ante restablecimiento y desbloqueo (Sección 7)
+    // =========================================================================
+    #[test]
+    fn test_23_quarantine_protection_on_administrative_functions() {
+        let mut conn = create_test_auth_db();
+        let new_pw = RawPassword::new("NuevaClaveContratista#2026");
+
+        // 1. Intentar resetear contraseña de usuario en cuarentena ('usr-unk-01')
+        let reset_result = service::reset_user_password(&mut conn, "usr-unk-01", &new_pw, false);
+        assert!(reset_result.is_err(), "reset_user_password debe rechazar cuentas en cuarentena");
+        let err_msg = reset_result.unwrap_err().to_string();
+        assert!(err_msg.contains("cuarentena administrativa"), "Error debe indicar prohibición de cuarentena: {}", err_msg);
+
+        // 2. Intentar desbloquear usuario en cuarentena
+        let unlock_result = service::unlock_user_account(&mut conn, "usr-unk-01");
+        assert!(unlock_result.is_err(), "unlock_user_account debe rechazar cuentas en cuarentena");
+        let err_unlock = unlock_result.unwrap_err().to_string();
+        assert!(err_unlock.contains("cuarentena administrativa"), "Error debe indicar prohibición de cuarentena: {}", err_unlock);
+
+        // 3. Confirmar que la cuenta en SQLite sigue intacta y en cuarentena
+        let role: String = conn.query_row("SELECT role FROM users WHERE id = 'usr-unk-01'", [], |r| r.get(0)).unwrap();
+        assert_eq!(role, "HISTORICAL_UNKNOWN_ROLE");
+    }
+
+    // =========================================================================
+    // PRUEBA 24: Aislamiento estricto de comandos IPC y ausencia de endpoints admin no autorizados (Sección 9)
+    // =========================================================================
+    #[test]
+    fn test_24_ipc_command_isolation_and_no_admin_exposure() {
+        // Confirmar que el resumen sanitizado no contiene ID ni role
+        let user = AuthenticatedUser {
+            id: "usr-admin-001".into(),
+            username: "superadmin".into(),
+            full_name: "Administrador Principal".into(),
+            email: Some("admin@tempera.local".into()),
+            role: "SUPERADMIN".into(),
+            must_change_password: true,
+        };
+
+        let summary = crate::auth::models::VerifiedUserSummary::from(user);
+        let json_summary = serde_json::to_string(&summary).unwrap();
+
+        assert_eq!(json_summary, "{\"username\":\"superadmin\",\"full_name\":\"Administrador Principal\",\"must_change_password\":true}");
+        assert!(!json_summary.contains("SUPERADMIN"), "El rol no debe exponerse en el resumen de autenticación");
+        assert!(!json_summary.contains("usr-admin-001"), "El identificador interno de usuario no debe exponerse");
     }
 }

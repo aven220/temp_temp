@@ -4,7 +4,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Información institucional del usuario autenticado de forma exitosa.
+/// Información institucional interna del usuario autenticado de forma exitosa.
+/// Diseñada para uso exclusivo en el backend de Rust (creación posterior de sesiones y auditoría).
 /// No contiene contraseñas, hashes, sales ni secretos criptográficos.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthenticatedUser {
@@ -14,6 +15,28 @@ pub struct AuthenticatedUser {
     pub email: Option<String>,
     pub role: String,
     pub must_change_password: bool,
+}
+
+/// Resumen sanitizado mínimo expuesto al frontend y canal IPC de Tauri.
+/// Aplica el principio de mínimo privilegio de datos:
+/// - No expone identificadores internos de base de datos (UUIDs primarios).
+/// - No expone roles para evitar que el cliente React implemente autorización insegura en frontend.
+/// - No expone correos ni metadatos innecesarios para el flujo de acceso.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedUserSummary {
+    pub username: String,
+    pub full_name: String,
+    pub must_change_password: bool,
+}
+
+impl From<AuthenticatedUser> for VerifiedUserSummary {
+    fn from(u: AuthenticatedUser) -> Self {
+        Self {
+            username: u.username,
+            full_name: u.full_name,
+            must_change_password: u.must_change_password,
+        }
+    }
 }
 
 /// Motivo técnico interno del fallo de autenticación para trazabilidad y auditoría.
@@ -37,12 +60,15 @@ pub enum AuthenticationFailureReason {
     UninitializedPassword,
 }
 
-/// Resultado interno detallado de la verificación de credenciales.
+/// Resultado interno detallado de la verificación de credenciales para el servicio de Rust.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthenticationResult {
     Success(AuthenticatedUser),
     Failure(AuthenticationFailureReason),
 }
+
+/// Mensaje de error neutral estandarizado para todas las causas de rechazo de credenciales.
+pub const GENERIC_AUTH_ERROR_MESSAGE: &str = "Credenciales no válidas o acceso restringido.";
 
 /// Respuesta sanitizada para interfaces externas o canal IPC.
 /// Aplica el principio de no discriminación de existencia de cuentas:
@@ -50,15 +76,15 @@ pub enum AuthenticationResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifyCredentialsResponse {
     pub is_authenticated: bool,
-    pub user: Option<AuthenticatedUser>,
+    pub user: Option<VerifiedUserSummary>,
     pub error_message: Option<String>,
 }
 
 impl VerifyCredentialsResponse {
-    pub fn success(user: AuthenticatedUser) -> Self {
+    pub fn success(user: impl Into<VerifiedUserSummary>) -> Self {
         Self {
             is_authenticated: true,
-            user: Some(user),
+            user: Some(user.into()),
             error_message: None,
         }
     }
@@ -67,7 +93,7 @@ impl VerifyCredentialsResponse {
         Self {
             is_authenticated: false,
             user: None,
-            error_message: Some("Credenciales no válidas o acceso restringido.".into()),
+            error_message: Some(GENERIC_AUTH_ERROR_MESSAGE.into()),
         }
     }
 }
