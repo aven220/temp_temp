@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod commands;
 pub mod db;
 pub mod error;
@@ -120,6 +121,7 @@ pub fn run() {
             commands::system::get_recent_audits,
             commands::system::trigger_backup,
             commands::system::check_backup_integrity,
+            commands::auth::verify_credentials,
         ])
         .run(tauri::generate_context!())
         .expect("Error al ejecutar la aplicación TEMPERA");
