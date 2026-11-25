@@ -81,6 +81,19 @@ CREATE TABLE IF NOT EXISTS user_role_history_log (
 CREATE INDEX IF NOT EXISTS idx_user_role_history_user ON user_role_history_log(user_id);
 CREATE INDEX IF NOT EXISTS idx_user_role_history_status ON user_role_history_log(transformation_status);
 
+-- Triggers de inmutabilidad estricta para user_role_history_log
+CREATE TRIGGER IF NOT EXISTS trg_prevent_update_user_role_history_log
+BEFORE UPDATE ON user_role_history_log
+BEGIN
+    SELECT RAISE(ABORT, 'ERR_ROLE_HISTORY_IMMUTABLE: user_role_history_log records are permanently immutable.');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_prevent_delete_user_role_history_log
+BEFORE DELETE ON user_role_history_log
+BEGIN
+    SELECT RAISE(ABORT, 'ERR_ROLE_HISTORY_IMMUTABLE: Deletion of user_role_history_log records is strictly forbidden.');
+END;
+
 -- 5. VISTA FORENSE DE HISTORIAL DE SESIONES
 CREATE VIEW IF NOT EXISTS v_session_history AS
 SELECT 

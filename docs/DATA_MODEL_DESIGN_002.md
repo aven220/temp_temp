@@ -25,6 +25,10 @@ El presente documento constituye la especificación formal del modelo de persist
 Para garantizar la integridad total, la gestión física de adjuntos y la trazabilidad de contingencias, el inventario definitivo consta de **24 tablas relacionales**, agrupadas en 9 dominios:
 
 > [!NOTE]
+> **Evolución del Inventario Físico en la Migración 003 (Subsistema de Seguridad):**  
+> Con la implementación de la Migración 003 (`003_auth_security_subsystem.sql` y Prompt 03B.1B), el esquema activo incorpora 4 nuevas tablas físicas de seguridad (`system_configuration`, `historical_unresolved_accounts`, `user_sessions`, `user_role_history_log`), alcanzando **28 tablas físicas activas**, más las 7 tablas históricas legadas de la versión 001 protegidas en modo solo lectura (35 tablas relacionales en total en `sqlite_master`). Véase el **Anexo 16: Reconciliación de Inventario — Subsistema de Seguridad y Autenticación** para el desglose integral.
+
+> [!NOTE]
 > **Aclaración sobre la Tabla 23 (`backup_records`):**  
 > En el resumen narrativo de la entrega 01G se omitió accidentalmente el renglón descriptivo 23, saltando directamente de `file_attachments` (22) a `restoration_records` (24). Se confirma y ratifica que la Tabla 23 es **`backup_records`** (Auditoría de respaldos generados). Las 24 tablas aparecen de forma íntegra y consistente en el inventario, el diagrama Mermaid, el diccionario de datos y la matriz de integridad.
 
@@ -886,3 +890,82 @@ Se formalizan en la arquitectura las siguientes rutas predeterminadas de persist
 >
 > **Estado de Implementación:**  
 > En cumplimiento estricto de las directrices del **PROMPT 01H**, **NO se ha creado el archivo de migración `002_definitive_model.sql`, no se han ejecutado migraciones ni se ha modificado la base de datos activa**. El diseño se declara formalmente **aprobado y cerrado**, quedando a la espera de la instrucción formal para iniciar la implementación de la migración 002.
+
+---
+
+## 16. Anexo de Reconciliación de Inventario — Subsistema de Seguridad y Autenticación (Migración 003)
+
+### 16.1. Inventario Físico Reconciliado de Tablas Relacionales
+
+Tras la aplicación de las migraciones 001, 002 y 003, el catálogo físico de SQLite (`sqlite_master`) alberga un total de **35 tablas relacionales**, categorizadas rigurosamente en dos grupos:
+
+1. **Tablas Físicas Activas de TEMPERA 2.0 (28 Tablas):**
+   - **Tablas 1 a 24:** Definidas en la Migración 002 (`002_definitive_model.sql`):
+     - *Topología:* `facilities`, `areas`
+     - *Activos:* `equipment`, `equipment_location_history`
+     - *Metrología:* `measurement_points`, `temperature_ranges`, `calibration_records`
+     - *Planificación:* `schedule_templates`, `calendar_exceptions`, `scheduled_obligations`
+     - *Operación:* `measurement_readings`, `measurement_corrections`, `omission_justifications`
+     - *Calidad:* `incidents`, `corrective_actions`
+     - *Cierres:* `monthly_closure_periods`, `monthly_closure_versions`, `closure_reopenings`
+     - *Seguridad e Infraestructura:* `users`, `user_area_scopes`, `audit_trail`, `file_attachments`, `backup_records`, `restoration_records`
+   - **Tablas 25 a 28:** Incorporadas en la Migración 003 (`003_auth_security_subsystem.sql`):
+     - **25. `system_configuration`:** Parámetros institucionales del sistema y marcador permanente irreversible de bootstrap (`system_bootstrap_completed`).
+     - **26. `historical_unresolved_accounts`:** Cuarentena y aislamiento administrativo preventivo de cuentas de usuario con roles anómalos, nulos, vacíos o desconocidos.
+     - **27. `user_sessions`:** Sesiones persistentes de usuario autenticado, identificadas por hash criptográfico SHA-256 de token opaco de 32 bytes con control estricto de timeout por inactividad y timeout absoluto.
+     - **28. `user_role_history_log`:** Bitácora inmutable de homologación determinista y trazabilidad histórica literal de roles de usuario.
+
+2. **Tablas Históricas Legadas de Versión 001 (7 Tablas en Solo Lectura):**
+   - Preservadas para fines forenses, de auditoría retrospectiva y no repudio:
+     `thermometers`, `temperature_records`, `measurement_schedules`, `monthly_closures`, `legacy_incidents` (renombrada desde `incidents`), `backup_history`, `audit_logs`.
+   - Estas tablas se encuentran selladas mediante triggers que impiden operaciones de inserción, actualización o eliminación (`INSERT`, `UPDATE`, `DELETE`).
+
+### 16.2. Vistas Forenses y de Consulta
+- **De Migración 002:**
+  - `v_active_equipment`: Equipos operativos con su área y sede.
+  - `v_thermometer_full_details`: Detalle metrológico de puntos de medición.
+  - `v_pending_obligations`: Obligaciones pendientes de toma.
+  - `v_historical_temperature_records`: Historial unificado de lecturas.
+- **De Migración 003:**
+  - `v_session_history`: Vista forense de auditoría de sesiones que relaciona `user_sessions` con datos de perfil de `users` (`username`, `full_name`, `role`, tokens revocados y razones de cierre).
+
+### 16.3. Matriz de Claves Foráneas del Subsistema de Seguridad (Migración 003)
+
+Todas las claves foráneas de las nuevas tablas siguen estrictamente la política `ON DELETE RESTRICT`, garantizando que ningún registro histórico o forense pueda ser borrado en cascada ni quedar huérfano:
+
+| Tabla Origen | Columna FK | Tabla Destino | Regla ON DELETE | Regla ON UPDATE | Justificación Técnica |
+|---|---|---|---|---|---|
+| `system_configuration` | *(Ninguna)* | *(Ninguna)* | N/A | N/A | Tabla autónoma de configuración local protegida por triggers de bloqueo. |
+| `historical_unresolved_accounts` | `user_id` | `users(id)` | **RESTRICT** | NO ACTION | Impide eliminar usuarios puestos en cuarentena administrativa. |
+| `historical_unresolved_accounts` | `resolved_by_user_id` | `users(id)` | **RESTRICT** | NO ACTION | Preserva la identidad del administrador o superadmin que resolvió la cuarentena. |
+| `user_sessions` | `user_id` | `users(id)` | **RESTRICT** | NO ACTION | Prohíbe borrar usuarios con sesiones asociadas (activas o históricas). |
+| `user_role_history_log` | `user_id` | `users(id)` | **RESTRICT** | NO ACTION | Mantiene intacta la referencia histórica forense de transformaciones de roles. |
+
+### 16.4. Semántica de Desactivación Lógica vs. Borrado Físico
+- En TEMPERA, los usuarios **nunca se eliminan físicamente** de la base de datos de producción (`DELETE FROM users`).
+- La desactivación se realiza de manera segura mediante **baja lógica** (`UPDATE users SET is_active = 0 WHERE id = ?`).
+- Esta operación no entra en conflicto con las restricciones `ON DELETE RESTRICT` de SQLite, ya que `RESTRICT` solo se dispara ante sentencias `DELETE`.
+- En consecuencia, archivar una cuenta desactiva su capacidad de iniciar sesión, pero preserva al 100% sus sesiones históricas (`user_sessions`), su bitácora de roles (`user_role_history_log`), sus registros de cuarentena (`historical_unresolved_accounts`) y su trazabilidad en la cadena SHA-256 (`audit_trail`).
+
+### 16.5. Triggers de Seguridad e Inmutabilidad de la Migración 003
+Para brindar garantías de seguridad a nivel de motor SQLite que no dependan del software aplicativo, se implementan los siguientes 4 triggers:
+
+1. **`trg_protect_locked_system_configuration`:**
+   - Evento: `BEFORE UPDATE ON system_configuration FOR EACH ROW WHEN OLD.is_locked = 1`
+   - Acción: `SELECT RAISE(ABORT, 'ERR_CONFIG_LOCKED: Locked system configuration keys cannot be modified or reset.');`
+   - Función: Impide alterar valores bloqueados, protegiendo de forma irreversible el marcador `system_bootstrap_completed`.
+
+2. **`trg_prevent_delete_locked_system_configuration`:**
+   - Evento: `BEFORE DELETE ON system_configuration FOR EACH ROW WHEN OLD.is_locked = 1`
+   - Acción: `SELECT RAISE(ABORT, 'ERR_CONFIG_LOCKED: Locked system configuration keys cannot be deleted.');`
+   - Función: Impide eliminar registros de configuración con `is_locked = 1`.
+
+3. **`trg_prevent_update_user_role_history_log`:**
+   - Evento: `BEFORE UPDATE ON user_role_history_log`
+   - Acción: `SELECT RAISE(ABORT, 'ERR_ROLE_HISTORY_IMMUTABLE: user_role_history_log records are permanently immutable.');`
+   - Función: Rechaza incondicionalmente cualquier intento de modificar `original_role_value`, `canonical_role_assigned` o `transformation_status`.
+
+4. **`trg_prevent_delete_user_role_history_log`:**
+   - Evento: `BEFORE DELETE ON user_role_history_log`
+   - Acción: `SELECT RAISE(ABORT, 'ERR_ROLE_HISTORY_IMMUTABLE: Deletion of user_role_history_log records is strictly forbidden.');`
+   - Función: Rechaza incondicionalmente cualquier intento de borrar registros de la bitácora histórica de roles.

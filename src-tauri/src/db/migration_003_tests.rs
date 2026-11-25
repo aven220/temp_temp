@@ -24,8 +24,8 @@ mod tests {
              ('usr-op-001', 'operador1', 'Carlos Operador', 'carlos@tempera.local', 'hash_op1', 'operator'),
              ('usr-aud-001', 'auditor1', 'Andres Auditor', 'andres@tempera.local', 'hash_aud', 'auditor'),
              ('usr-unk-01', 'tecnico_externo', 'Técnico Contratista', 'tec@externo.local', 'hash_unk', 'tecnico_externo'),
-             ('usr-empty-01', 'usuario_rol_vacio', 'Usuario Rol Vacío', 'vacio@tempera.local', 'hash_empty', '   '),
-             ('usr-null-01', 'usuario_sin_rol', 'Usuario Sin Rol', 'sinrol@tempera.local', 'hash_null', 'ROLE_ANOMALY')",
+             ('usr-empty-01', 'usuario_rol_espacios', 'Usuario Rol Espacios', 'espacios@tempera.local', 'hash_empty', '   '),
+             ('usr-empty-str-01', 'usuario_cadena_vacia', 'Usuario Cadena Vacía', 'vacia@tempera.local', 'hash_empty_str', '')",
             [],
         ).unwrap();
 
@@ -195,7 +195,7 @@ mod tests {
         let mut conn = create_populated_002_db();
         migrations::apply_migration_003(&mut conn).unwrap();
 
-        // Las cuentas usr-unk-01, usr-null-01 y usr-empty-01 deben estar en historical_unresolved_accounts
+        // Las cuentas usr-unk-01, usr-empty-01 y usr-empty-str-01 deben estar en historical_unresolved_accounts
         let quarantined_count: i64 = conn.query_row("SELECT COUNT(1) FROM historical_unresolved_accounts", [], |r| r.get(0)).unwrap();
         assert_eq!(quarantined_count, 3, "Deben aislarse exactamente 3 cuentas con roles anómalos");
 
@@ -218,16 +218,16 @@ mod tests {
         assert_eq!(active_unk, 0, "Las cuentas en cuarentena deben quedar desactivadas (is_active = 0)");
         assert_eq!(must_change_unk, 1, "Debe requerir cambio obligatorio de contraseña");
 
-        // 2. Rol anómalo / corrupto ('ROLE_ANOMALY')
-        let orig_role_null: Option<String> = conn.query_row(
-            "SELECT original_role_value FROM historical_unresolved_accounts WHERE user_id = 'usr-null-01'",
+        // 2. Rol con cadena vacía exacta ('')
+        let orig_role_empty_str: Option<String> = conn.query_row(
+            "SELECT original_role_value FROM historical_unresolved_accounts WHERE user_id = 'usr-empty-str-01'",
             [],
             |r| r.get(0),
         ).unwrap();
-        assert_eq!(orig_role_null, Some("ROLE_ANOMALY".into()), "Debe conservarse el rol anómalo original");
+        assert_eq!(orig_role_empty_str, Some("".into()), "Debe conservarse la cadena vacía exacta original");
 
-        let active_null: i64 = conn.query_row("SELECT is_active FROM users WHERE id = 'usr-null-01'", [], |r| r.get(0)).unwrap();
-        assert_eq!(active_null, 0);
+        let active_empty_str: i64 = conn.query_row("SELECT is_active FROM users WHERE id = 'usr-empty-str-01'", [], |r| r.get(0)).unwrap();
+        assert_eq!(active_empty_str, 0);
 
         // 3. Rol vacío ('   ')
         let orig_role_empty: Option<String> = conn.query_row(
@@ -475,5 +475,270 @@ mod tests {
             |r| r.get(0),
         ).unwrap();
         assert_eq!(sess_count_after_deact, 1, "La desactivación lógica de usuario conserva intactos sus registros de sesiones");
+    }
+
+    // =========================================================================
+    // PRUEBA 18: Inmutabilidad estricta de user_role_history_log mediante triggers (Prompt 03B.1B)
+    // =========================================================================
+    #[test]
+    fn test_18_user_role_history_log_immutability_triggers() {
+        let mut conn = create_populated_002_db();
+        migrations::apply_migration_003(&mut conn).unwrap();
+
+        // 1. Verificar que los triggers existen físicamente en sqlite_master
+        let trg_update_count: i64 = conn.query_row(
+            "SELECT COUNT(1) FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_prevent_update_user_role_history_log'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(trg_update_count, 1, "El trigger trg_prevent_update_user_role_history_log debe existir");
+
+        let trg_delete_count: i64 = conn.query_row(
+            "SELECT COUNT(1) FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_prevent_delete_user_role_history_log'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(trg_delete_count, 1, "El trigger trg_prevent_delete_user_role_history_log debe existir");
+
+        // 2. Verificar que SELECT funciona normalmente
+        let log_count: i64 = conn.query_row(
+            "SELECT COUNT(1) FROM user_role_history_log",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert!(log_count > 0, "Debe ser posible leer user_role_history_log");
+
+        // 3. Intento de UPDATE sobre original_role_value -> Abortado por trigger
+        let update_orig_err = conn.execute(
+            "UPDATE user_role_history_log SET original_role_value = 'forged_role' WHERE user_id = 'usr-admin-001'",
+            [],
+        );
+        assert!(update_orig_err.is_err(), "UPDATE sobre original_role_value debe ser rechazado incondicionalmente");
+        let err_msg = update_orig_err.unwrap_err().to_string();
+        assert!(err_msg.contains("ERR_ROLE_HISTORY_IMMUTABLE"), "Mensaje de error debe indicar inmutabilidad: {}", err_msg);
+
+        // 4. Intento de UPDATE sobre canonical_role_assigned -> Abortado por trigger
+        let update_canon_err = conn.execute(
+            "UPDATE user_role_history_log SET canonical_role_assigned = 'SUPERADMIN' WHERE user_id = 'usr-unk-01'",
+            [],
+        );
+        assert!(update_canon_err.is_err(), "UPDATE sobre canonical_role_assigned debe ser rechazado incondicionalmente");
+        let err_msg = update_canon_err.unwrap_err().to_string();
+        assert!(err_msg.contains("ERR_ROLE_HISTORY_IMMUTABLE"), "Mensaje de error debe indicar inmutabilidad: {}", err_msg);
+
+        // 5. Intento de UPDATE sobre transformation_status -> Abortado por trigger
+        let update_stat_err = conn.execute(
+            "UPDATE user_role_history_log SET transformation_status = 'HOMOLOGATED' WHERE user_id = 'usr-unk-01'",
+            [],
+        );
+        assert!(update_stat_err.is_err(), "UPDATE sobre transformation_status debe ser rechazado incondicionalmente");
+        let err_msg = update_stat_err.unwrap_err().to_string();
+        assert!(err_msg.contains("ERR_ROLE_HISTORY_IMMUTABLE"), "Mensaje de error debe indicar inmutabilidad: {}", err_msg);
+
+        // 6. Intento de DELETE de un registro individual -> Abortado por trigger
+        let delete_single_err = conn.execute(
+            "DELETE FROM user_role_history_log WHERE user_id = 'usr-admin-001'",
+            [],
+        );
+        assert!(delete_single_err.is_err(), "DELETE individual en user_role_history_log debe ser rechazado incondicionalmente");
+        let err_msg = delete_single_err.unwrap_err().to_string();
+        assert!(err_msg.contains("ERR_ROLE_HISTORY_IMMUTABLE"), "Mensaje de error debe indicar inmutabilidad: {}", err_msg);
+
+        // 7. Intento de DELETE masivo -> Abortado por trigger
+        let delete_all_err = conn.execute(
+            "DELETE FROM user_role_history_log",
+            [],
+        );
+        assert!(delete_all_err.is_err(), "DELETE masivo en user_role_history_log debe ser rechazado incondicionalmente");
+        let err_msg = delete_all_err.unwrap_err().to_string();
+        assert!(err_msg.contains("ERR_ROLE_HISTORY_IMMUTABLE"), "Mensaje de error debe indicar inmutabilidad: {}", err_msg);
+
+        // 8. Confirmar que los datos siguen 100% íntegros e inalterados
+        let post_count: i64 = conn.query_row(
+            "SELECT COUNT(1) FROM user_role_history_log",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(post_count, log_count, "El conteo de registros en user_role_history_log debe permanecer intacto");
+    }
+
+    // =========================================================================
+    // PRUEBA 19: Preservación explícita de roles SQL NULL, vacíos y con espacios (Prompt 03B.1B)
+    // =========================================================================
+    #[test]
+    fn test_19_distinct_null_empty_and_spaces_preservation() {
+        // Parte A: Verificación en base de datos estándar poblada
+        let mut conn = create_populated_002_db();
+        migrations::apply_migration_003(&mut conn).unwrap();
+
+        // 1. Rol con espacios '   ' (usr-empty-01)
+        let orig_spaces_quarantine: Option<String> = conn.query_row(
+            "SELECT original_role_value FROM historical_unresolved_accounts WHERE user_id = 'usr-empty-01'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(orig_spaces_quarantine, Some("   ".into()), "Debe preservarse literalmente la cadena de espacios en historical_unresolved_accounts");
+
+        let orig_spaces_log: Option<String> = conn.query_row(
+            "SELECT original_role_value FROM user_role_history_log WHERE user_id = 'usr-empty-01'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(orig_spaces_log, Some("   ".into()), "Debe preservarse literalmente la cadena de espacios en user_role_history_log");
+
+        // 2. Rol con cadena vacía exacta '' (usr-empty-str-01)
+        let orig_empty_quarantine: Option<String> = conn.query_row(
+            "SELECT original_role_value FROM historical_unresolved_accounts WHERE user_id = 'usr-empty-str-01'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(orig_empty_quarantine, Some("".into()), "Debe preservarse exactamente la cadena vacía '' en historical_unresolved_accounts");
+
+        let orig_empty_log: Option<String> = conn.query_row(
+            "SELECT original_role_value FROM user_role_history_log WHERE user_id = 'usr-empty-str-01'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(orig_empty_log, Some("".into()), "Debe preservarse exactamente la cadena vacía '' en user_role_history_log");
+
+        // 3. Rol desconocido 'tecnico_externo' (usr-unk-01)
+        let orig_unk_quarantine: Option<String> = conn.query_row(
+            "SELECT original_role_value FROM historical_unresolved_accounts WHERE user_id = 'usr-unk-01'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(orig_unk_quarantine, Some("tecnico_externo".into()), "Debe preservarse el rol desconocido exacto en historical_unresolved_accounts");
+
+        let orig_unk_log: Option<String> = conn.query_row(
+            "SELECT original_role_value FROM user_role_history_log WHERE user_id = 'usr-unk-01'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(orig_unk_log, Some("tecnico_externo".into()), "Debe preservarse el rol desconocido exacto en user_role_history_log");
+
+        // Parte B: Simulación de caso con rol SQL NULL literal
+        let mut conn_null = Connection::open_in_memory().unwrap();
+        // Creamos la tabla users previamente con columna role nullable (simulando anomalía o tabla sin NOT NULL)
+        conn_null.execute_batch("
+            CREATE TABLE users (
+                id TEXT PRIMARY KEY,
+                username TEXT NOT NULL UNIQUE,
+                full_name TEXT NOT NULL,
+                email TEXT,
+                password_hash TEXT NOT NULL,
+                role TEXT,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                must_change_password INTEGER NOT NULL DEFAULT 0,
+                created_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                updated_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+            );
+        ").unwrap();
+
+        let m1_sql = include_str!("../../migrations/001_initial_schema.sql");
+        conn_null.execute_batch(m1_sql).unwrap();
+        conn_null.execute("INSERT INTO schema_migrations (version, name, checksum) VALUES (1, '001_initial_schema', 'chk-v1')", []).unwrap();
+
+        // Insertar usr-admin-001 para satisfacer FK de migración 002 y el usuario con role NULL
+        conn_null.execute(
+            "INSERT INTO users (id, username, full_name, email, password_hash, role) VALUES 
+             ('usr-admin-001', 'superadmin', 'Admin Principal', 'admin@tempera.local', 'hash_admin', 'superadmin'),
+             ('usr-literal-null-01', 'usuario_null_literal', 'Usuario Con Rol Null', 'null@tempera.local', 'hash_null', NULL)",
+            [],
+        ).unwrap();
+
+        migrations::apply_migration_002(&mut conn_null).unwrap();
+
+        // Aplicamos la migración 003
+        migrations::apply_migration_003(&mut conn_null).expect("Migración 003 debe aplicar con éxito incluso con rol SQL NULL");
+
+        // En historical_unresolved_accounts se debe guardar None (SQL NULL)
+        let null_quarantine: Option<String> = conn_null.query_row(
+            "SELECT original_role_value FROM historical_unresolved_accounts WHERE user_id = 'usr-literal-null-01'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(null_quarantine, None, "Un rol SQL NULL debe almacenarse como NULL (None) en historical_unresolved_accounts");
+
+        // En user_role_history_log se debe guardar None (SQL NULL)
+        let (null_log, canon_assigned, trans_status): (Option<String>, String, String) = conn_null.query_row(
+            "SELECT original_role_value, canonical_role_assigned, transformation_status FROM user_role_history_log WHERE user_id = 'usr-literal-null-01'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(null_log, None, "Un rol SQL NULL debe almacenarse como NULL (None) en user_role_history_log");
+        assert_eq!(canon_assigned, "HISTORICAL_UNKNOWN_ROLE");
+        assert_eq!(trans_status, "QUARANTINED");
+
+        // En users debe figurar en cuarentena, desactivado y con cambio forzoso de clave
+        let (role_users, active_users, must_change_users): (String, i64, i64) = conn_null.query_row(
+            "SELECT role, is_active, must_change_password FROM users WHERE id = 'usr-literal-null-01'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(role_users, "HISTORICAL_UNKNOWN_ROLE");
+        assert_eq!(active_users, 0, "Cuenta con rol NULL debe quedar desactivada");
+        assert_eq!(must_change_users, 1, "Cuenta con rol NULL debe exigir cambio de clave");
+    }
+
+    // =========================================================================
+    // PRUEBA 20: Claves foráneas ON DELETE RESTRICT y seguridad ante desactivación lógica (Prompt 03B.1B)
+    // =========================================================================
+    #[test]
+    fn test_20_referential_integrity_and_deactivation_safety() {
+        let mut conn = create_populated_002_db();
+        migrations::apply_migration_003(&mut conn).unwrap();
+
+        // 1. Probar FK: user_sessions.user_id -> users(id) ON DELETE RESTRICT
+        conn.execute(
+            "INSERT INTO user_sessions (id, user_id, session_token_hash, expires_at_utc, idle_expires_at_utc)
+             VALUES ('sess-test-20', 'usr-admin-001', 'token_hash_20_admin', '2026-11-25T18:00:00Z', '2026-11-25T10:15:00Z')",
+            [],
+        ).unwrap();
+
+        let del_sess_user_err = conn.execute("DELETE FROM users WHERE id = 'usr-admin-001'", []);
+        assert!(del_sess_user_err.is_err(), "ON DELETE RESTRICT en user_sessions debe impedir borrar usuario");
+
+        // 2. Probar FK: historical_unresolved_accounts.user_id -> users(id) ON DELETE RESTRICT
+        let del_quar_user_err = conn.execute("DELETE FROM users WHERE id = 'usr-unk-01'", []);
+        assert!(del_quar_user_err.is_err(), "ON DELETE RESTRICT en historical_unresolved_accounts debe impedir borrar usuario en cuarentena");
+
+        // 3. Probar FK: historical_unresolved_accounts.resolved_by_user_id -> users(id) ON DELETE RESTRICT
+        conn.execute(
+            "UPDATE historical_unresolved_accounts 
+             SET resolved_by_user_id = 'usr-sup-001', resolved_at_utc = '2026-11-25T11:00:00Z', resolution_notes = 'Resuelto para auditoría'
+             WHERE user_id = 'usr-unk-01'",
+            [],
+        ).unwrap();
+
+        let del_resolv_user_err = conn.execute("DELETE FROM users WHERE id = 'usr-sup-001'", []);
+        assert!(del_resolv_user_err.is_err(), "ON DELETE RESTRICT en resolved_by_user_id debe impedir borrar usuario resolutor");
+
+        // 4. Probar FK: user_role_history_log.user_id -> users(id) ON DELETE RESTRICT
+        let del_log_user_err = conn.execute("DELETE FROM users WHERE id = 'usr-aud-001'", []);
+        assert!(del_log_user_err.is_err(), "ON DELETE RESTRICT en user_role_history_log debe impedir borrar usuario con registro histórico");
+
+        // 5. Verificar que la desactivación lógica (is_active = 0) funciona sin violación de FK y preserva los datos
+        let deactivate_res = conn.execute("UPDATE users SET is_active = 0 WHERE id = 'usr-admin-001'", []);
+        assert!(deactivate_res.is_ok(), "La desactivación lógica de usuario debe permitirse sin error");
+
+        // Verificar que la sesión sigue existiendo
+        let sess_count: i64 = conn.query_row(
+            "SELECT COUNT(1) FROM user_sessions WHERE user_id = 'usr-admin-001'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(sess_count, 1, "La sesión debe conservarse intacta tras desactivar al usuario");
+
+        // Verificar que el log de roles sigue intacto
+        let log_count: i64 = conn.query_row(
+            "SELECT COUNT(1) FROM user_role_history_log WHERE user_id = 'usr-admin-001'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(log_count, 1, "El log histórico de rol debe conservarse intacto tras desactivar al usuario");
+
+        // 6. PRAGMA foreign_key_check final
+        let fk_check: i64 = conn.query_row("PRAGMA foreign_key_check", [], |_| Ok(1)).unwrap_or(0);
+        assert_eq!(fk_check, 0, "No deben existir violaciones de claves foráneas");
     }
 }
