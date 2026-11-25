@@ -455,13 +455,46 @@ erDiagram
 - `full_name` (TEXT, NOT NULL): Nombre y apellidos completos.
 - `email` (TEXT): Correo institucional.
 - `password_hash` (TEXT, NOT NULL): Hash seguro **Argon2id** (OWASP: 64MB memoria, 3 iteraciones, 4 hilos paralelos). Prohibido SHA-256 plano.
-- `role` (TEXT, NOT NULL): `CHECK(role IN ('SUPERADMIN', 'ADMINISTRATOR', 'OPERATOR_IN_CHARGE', 'AUDITOR'))`.
+- `role` (TEXT, NOT NULL): `CHECK(role IN ('SUPERADMIN', 'ADMINISTRATOR', 'OPERATOR_IN_CHARGE', 'AUDITOR', 'HISTORICAL_UNKNOWN_ROLE'))`.
 - `is_active` (INTEGER, NOT NULL, DEFAULT 1): `CHECK(is_active IN (0, 1))`.
 - `must_change_password` (INTEGER, NOT NULL, DEFAULT 0).
+- `failed_login_attempts` (INTEGER, NOT NULL, DEFAULT 0): Contador de fallos consecutivos para bloqueo por fuerza bruta (incorporado en migración 003).
+- `locked_until_utc` (TEXT, DEFAULT NULL): Timestamp límite de bloqueo temporal tras 5 fallos (incorporado en migración 003).
+- `password_changed_at_utc` (TEXT, DEFAULT NULL): Momento de última actualización de clave para invalidación de sesiones (incorporado en migración 003).
 - `created_at_utc` (TEXT, NOT NULL, DEFAULT `(strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))`).
 - `last_login_utc` (TEXT): Última sesión iniciada.
 
-#### 4.7.2. `user_area_scopes` (Alcance Operativo de Usuarios)
+#### 4.7.2. `historical_unresolved_accounts` (Cuarentena de Cuentas Anómalas) — **[Migración 003]**
+- `user_id` (TEXT, PK, FK -> `users(id)` ON DELETE CASCADE): Usuario en cuarentena.
+- `original_role_value` (TEXT): Valor literal del rol histórico previo a la migración 003.
+- `quarantine_reason` (TEXT, NOT NULL): Causa de aislamiento ('Rol no reconocido durante migración 003').
+- `flagged_at_utc` (TEXT, NOT NULL, DEFAULT `(strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))`).
+- `resolved_by_user_id` (TEXT, FK -> `users(id)` ON DELETE RESTRICT): Superadministrador que remedia.
+- `resolved_at_utc` (TEXT): Momento de resolución y asignación de rol canónico.
+- `resolution_notes` (TEXT): Justificación administrativa del dictamen.
+
+#### 4.7.3. `user_sessions` (Catálogo Persistente de Sesiones) — **[Tabla 25 — Migración 003]**
+- `id` (TEXT, PK): UUIDv4 de la sesión.
+- `user_id` (TEXT, NOT NULL, FK -> `users(id)` ON DELETE CASCADE).
+- `session_token_hash` (TEXT, NOT NULL, UNIQUE): Hash SHA-256 del token opaco CSPRNG de 32 bytes (el token original nunca se almacena en disco).
+- `created_at_utc` (TEXT, NOT NULL, DEFAULT `(strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))`).
+- `last_activity_utc` (TEXT, NOT NULL, DEFAULT `(strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))`).
+- `expires_at_utc` (TEXT, NOT NULL): Límite absoluto de sesión (8 horas continuas).
+- `idle_expires_at_utc` (TEXT, NOT NULL): Límite por inactividad (15 minutos sin llamadas IPC).
+- `is_revoked` (INTEGER, NOT NULL, DEFAULT 0): `CHECK(is_revoked IN (0, 1))`.
+- `revoked_reason` (TEXT, DEFAULT NULL): Causa de expiración o terminación ('MANUAL_LOGOUT', 'IDLE_TIMEOUT', 'ABSOLUTE_TIMEOUT', 'USER_DEACTIVATED', 'PASSWORD_CHANGED', 'ADMIN_REVOCATION', 'SYSTEM_SHUTDOWN', 'ORPHANED_UNEXPECTED_SHUTDOWN').
+- `client_machine_name` (TEXT): Nombre de la estación de trabajo física.
+- `os_user_name` (TEXT): Nombre de usuario de red o Windows local.
+
+#### 4.7.4. `system_configuration` (Configuración e Inicialización Irreversible) — **[Migración 003]**
+- `key` (TEXT, PK): Nombre del parámetro ('system_bootstrap_completed', etc.).
+- `value` (TEXT, NOT NULL): Valor configurado.
+- `is_locked` (INTEGER, NOT NULL, DEFAULT 0): `CHECK(is_locked IN (0, 1))`.
+- `created_at_utc` (TEXT, NOT NULL, DEFAULT `(strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))`).
+- `updated_at_utc` (TEXT, NOT NULL, DEFAULT `(strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))`).
+- *Inmutabilidad absoluta:* Protegida por triggers `trg_protect_locked_system_configuration` y `trg_prevent_delete_locked_system_configuration` que abortan `UPDATE` y `DELETE` si `is_locked = 1`.
+
+#### 4.7.5. `user_area_scopes` (Alcance Operativo de Usuarios)
 - `id` (TEXT, PK): UUIDv4 del alcance.
 - `user_id` (TEXT, NOT NULL, FK -> `users(id)` ON DELETE CASCADE).
 - `facility_id` (TEXT, NOT NULL, FK -> `facilities(id)` ON DELETE CASCADE).

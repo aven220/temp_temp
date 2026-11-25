@@ -2,6 +2,8 @@ pub mod migrations;
 pub mod backup;
 #[cfg(test)]
 mod migration_002_tests;
+#[cfg(test)]
+mod migration_003_tests;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};

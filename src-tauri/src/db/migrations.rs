@@ -4,6 +4,7 @@ use crate::error::{TemperaError, TemperaResult};
 
 const MIGRATION_001_SQL: &str = include_str!("../../migrations/001_initial_schema.sql");
 const MIGRATION_002_SQL: &str = include_str!("../../migrations/002_definitive_model.sql");
+const MIGRATION_003_SQL: &str = include_str!("../../migrations/003_auth_security_subsystem.sql");
 
 pub fn run_migrations(conn: &mut Connection) -> TemperaResult<()> {
     // 1. Asegurar tabla de control de versiones de esquema
@@ -54,6 +55,22 @@ pub fn run_migrations(conn: &mut Connection) -> TemperaResult<()> {
         log::info!("Aplicando migración definitiva 002_definitive_model...");
         apply_migration_002(conn)?;
         log::info!("Migración 002 aplicada y verificada con éxito.");
+    }
+
+    // 4. Comprobar si migración 3 ya fue aplicada
+    let v3_applied: bool = conn
+        .query_row(
+            "SELECT COUNT(1) FROM schema_migrations WHERE version = 3",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|count| count > 0)
+        .unwrap_or(false);
+
+    if !v3_applied {
+        log::info!("Aplicando migración de seguridad 003_auth_security_subsystem...");
+        apply_migration_003(conn)?;
+        log::info!("Migración 003 aplicada y verificada con éxito.");
     }
 
     Ok(())
@@ -467,6 +484,132 @@ pub fn apply_migration_002(conn: &mut Connection) -> TemperaResult<()> {
     )?;
 
     // 9. Confirmación atómica de la transacción
+    tx.commit()?;
+
+    Ok(())
+}
+
+pub fn apply_migration_003(conn: &mut Connection) -> TemperaResult<()> {
+    // 1. Validar que la migración 2 esté aplicada y la 3 no esté aplicada aún (idempotencia y orden)
+    let v2_applied: bool = conn
+        .query_row(
+            "SELECT COUNT(1) FROM schema_migrations WHERE version = 2",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|c| c > 0)
+        .unwrap_or(false);
+
+    if !v2_applied {
+        return Err(TemperaError::Migration(
+            "Fallo de precondición: La migración 002 debe estar aplicada antes de ejecutar la migración 003.".into(),
+        ));
+    }
+
+    let v3_applied: bool = conn
+        .query_row(
+            "SELECT COUNT(1) FROM schema_migrations WHERE version = 3",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|c| c > 0)
+        .unwrap_or(false);
+
+    if v3_applied {
+        return Err(TemperaError::Migration(
+            "La migración 003 ya ha sido aplicada previamente (idempotencia estricta).".into(),
+        ));
+    }
+
+    // 2. Ejecución atómica y transaccional
+    let tx = conn.transaction()?;
+
+    // 3. Crear las nuevas tablas e índices desde MIGRATION_003_SQL
+    // (system_configuration, historical_unresolved_accounts, user_sessions, v_session_history)
+    tx.execute_batch(MIGRATION_003_SQL)?;
+
+    // 4. Incorporar columnas en users con comprobación condicional de existencia
+    if !column_exists_tx(&tx, "users", "failed_login_attempts")? {
+        tx.execute(
+            "ALTER TABLE users ADD COLUMN failed_login_attempts INTEGER NOT NULL DEFAULT 0;",
+            [],
+        )?;
+    }
+
+    if !column_exists_tx(&tx, "users", "locked_until_utc")? {
+        tx.execute(
+            "ALTER TABLE users ADD COLUMN locked_until_utc TEXT DEFAULT NULL;",
+            [],
+        )?;
+    }
+
+    if !column_exists_tx(&tx, "users", "password_changed_at_utc")? {
+        tx.execute(
+            "ALTER TABLE users ADD COLUMN password_changed_at_utc TEXT DEFAULT NULL;",
+            [],
+        )?;
+    }
+
+    // 5. Aislamiento preventivo de cuentas con roles desconocidos, nulos o vacíos en historical_unresolved_accounts
+    tx.execute(
+        "INSERT OR IGNORE INTO historical_unresolved_accounts (user_id, original_role_value, quarantine_reason)
+         SELECT id, role, 'Rol no reconocido durante la migración 003'
+         FROM users
+         WHERE role NOT IN ('superadmin', 'supervisor', 'operator', 'auditor', 'SUPERADMIN', 'ADMINISTRATOR', 'OPERATOR_IN_CHARGE', 'AUDITOR')
+            OR role IS NULL 
+            OR length(trim(COALESCE(role, ''))) = 0;",
+        [],
+    )?;
+
+    // Desactivar obligatoriamente y marcar cambio de contraseña a las cuentas en cuarentena
+    tx.execute(
+        "UPDATE users 
+         SET role = 'HISTORICAL_UNKNOWN_ROLE', is_active = 0, must_change_password = 1
+         WHERE id IN (SELECT user_id FROM historical_unresolved_accounts);",
+        [],
+    )?;
+
+    // 6. Homologación determinista de roles canónicos reconocidos
+    tx.execute(
+        "UPDATE users SET role = 'SUPERADMIN' WHERE role IN ('superadmin', 'SUPERADMIN');",
+        [],
+    )?;
+    tx.execute(
+        "UPDATE users SET role = 'ADMINISTRATOR' WHERE role IN ('supervisor', 'ADMINISTRATOR');",
+        [],
+    )?;
+    tx.execute(
+        "UPDATE users SET role = 'OPERATOR_IN_CHARGE' WHERE role IN ('operator', 'OPERATOR_IN_CHARGE');",
+        [],
+    )?;
+    tx.execute(
+        "UPDATE users SET role = 'AUDITOR' WHERE role IN ('auditor', 'AUDITOR');",
+        [],
+    )?;
+
+    // 7. Verificación de integridad SQLite y claves foráneas dentro de la transacción
+    let fk_violations: i64 = tx.query_row("PRAGMA foreign_key_check", [], |_| Ok(1)).unwrap_or(0);
+    if fk_violations > 0 {
+        return Err(TemperaError::Migration(
+            "Fallo crítico: Violación de claves foráneas detectada durante migración 003".into(),
+        ));
+    }
+
+    let integrity_check: String = tx.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    if integrity_check != "ok" {
+        return Err(TemperaError::Migration(format!(
+            "Fallo de integridad SQLite tras migración 003: {}",
+            integrity_check
+        )));
+    }
+
+    // 8. Registrar versión 3 aplicada formalmente
+    tx.execute(
+        "INSERT INTO schema_migrations (version, name, checksum) VALUES (?1, ?2, ?3)",
+        (3, "003_auth_security_subsystem", "auth_security_v3_sha256"),
+    )?;
+
+    // 9. Confirmación atómica
     tx.commit()?;
 
     Ok(())
