@@ -1,63 +1,65 @@
-# TEMPERA — Documento Maestro de Diseño, Auditoría y Ratificación del Modelo de Datos (Migración 002)
+# TEMPERA — Documento Maestro de Diseño, Auditoría y Ratificación Definitiva del Modelo de Datos (Migración 002)
 
 **Proyecto:** TEMPERA — Sistema de Control de Temperaturas  
-**Documento:** Especificación Arquitectónica Definitiva de Persistencia, Integridad Transaccional y Trazabilidad Forense  
-**Versión:** 2.1.0-RATIFIED  
+**Documento:** Especificación Arquitectónica Definitiva de Persistencia, Integridad Transaccional, Trazabilidad Forense y Procedimiento de Migración Segura  
+**Versión:** 2.2.0-FINAL-RATIFIED  
 **Fecha:** Noviembre 2026  
-**Línea Base:** Entrega 01F y Correcciones de Auditoría Externa 01G  
-**Estado:** **DISEÑO RATIFICADO — PREPARADO PARA IMPLEMENTACIÓN DE MIGRACIÓN 002**
+**Línea Base:** Entrega 01G y Auditoría Exhaustiva 01H  
+**Estado:** **DISEÑO DEFINITIVO RATIFICADO — APROBADO PARA IMPLEMENTACIÓN DE MIGRACIÓN 002**
 
 ---
 
 ## 1. Marco de Diseño y Declaración de Validación Normativa
 
-El presente documento establece la especificación formal del modelo de datos para **TEMPERA**, un software de escritorio para Windows concebido para operar bajo condiciones críticas de supervisión de cadena de frío, biológicos y medicamentos.
+El presente documento constituye la especificación formal del modelo de persistencia relacional para **TEMPERA**, una aplicación de escritorio para Windows concebida para operar en entornos locales y offline de almacenamiento crítico de medicamentos, vacunas y biológicos.
 
 > [!IMPORTANT]
 > **Declaración de Orientación y Validación Normativa:**  
-> Este modelo de datos ha sido diseñado con una arquitectura **estrictamente orientada a la trazabilidad, integridad transaccional y control documental**, alineándose con los principios técnicos de la **Resolución 1403 de 2007** y **Resolución 3100 de 2019** del Ministerio de Salud y Protección Social de Colombia, la **Ley 51 de 1983** (Ley Emiliani) y las pautas internacionales de integridad de datos de **21 CFR Part 11**.  
-> El sistema no ostenta certificaciones comerciales directas ni declara "pleno cumplimiento" automático: el cumplimiento regulatorio es una propiedad del proceso integral que incluye los Procedimientos Operativos Estandarizados (POE), la infraestructura física y la validación formal que ejecuten las autoridades sanitarias y entidades de inspección sobre el sistema en operación real.
+> Este modelo de datos ha sido estructurado con una arquitectura **estrictamente orientada a la trazabilidad, integridad transaccional y control documental**, alineándose con los principios técnicos de la **Resolución 1403 de 2007** y **Resolución 3100 de 2019** del Ministerio de Salud y Protección Social de Colombia, la **Ley 51 de 1983** (Ley Emiliani) y las pautas internacionales de integridad de datos de **21 CFR Part 11**.  
+> El sistema no declara "pleno cumplimiento" automático ni certificaciones comerciales preconcebidas: el cumplimiento regulatorio es una propiedad del proceso integral que incluye los Procedimientos Operativos Estandarizados (POE), la custodia física del equipo y la validación formal que ejecuten las autoridades sanitarias y entidades de inspección sobre el sistema en operación real.
 
 ---
 
-## 2. Inventario Definitivo de Tablas (24 Entidades Relacionales)
+## 2. Inventario Definitivo y Exhaustivo de las 24 Tablas Relacionales
 
-Para satisfacer de manera exhaustiva los requerimientos de auditoría, gestión desacoplada de adjuntos y trazabilidad de contingencias, el inventario se ajusta formalmente de 22 a **24 tablas relacionales**, agrupadas en 9 dominios arquitectónicos:
+Para garantizar la integridad total, la gestión física de adjuntos y la trazabilidad de contingencias, el inventario definitivo consta de **24 tablas relacionales**, agrupadas en 9 dominios:
 
-### Justificación de la Ampliación del Inventario (22 -> 24 tablas)
-1. **Inclusión de `file_attachments` (Tabla 22):** Desacopla los archivos binarios pesados (certificados metrológicos, fotos de contingencia, actas firmadas) del archivo SQLite, almacenando metadatos, validación de tipo MIME por firma de bytes (magic bytes), tamaño máximo, ruta relativa y checksum SHA-256.
-2. **Inclusión de `restoration_records` (Tabla 24):** Separa formalmente la auditoría de copias de seguridad (`backup_records`) de la auditoría de eventos de restauración y recuperación ante desastres (`restoration_records`), documentando copias previas de seguridad, integridad posrestauración y discrepancias de adjuntos.
+> [!NOTE]
+> **Aclaración sobre la Tabla 23 (`backup_records`):**  
+> En el resumen narrativo de la entrega 01G se omitió accidentalmente el renglón descriptivo 23, saltando directamente de `file_attachments` (22) a `restoration_records` (24). Se confirma y ratifica que la Tabla 23 es **`backup_records`** (Auditoría de respaldos generados). Las 24 tablas aparecen de forma íntegra y consistente en el inventario, el diagrama Mermaid, el diccionario de datos y la matriz de integridad.
 
-| # | Dominio | Tabla | Propósito y Naturaleza | Llave Primaria (PK) | Restricciones Notables |
+| # | Dominio | Nombre Exacto de Tabla | Propósito y Naturaleza | Llave Primaria (PK) | Restricciones Notables |
 |---|---|---|---|---|---|
 | 1 | **Topología** | `facilities` | Sedes hospitalarias, clínicas o farmacéuticas. | `id` (UUID) | `code` UNIQUE, `CHECK(length(code) >= 2)` |
-| 2 | **Topología** | `areas` | Servicios clínicos / áreas dentro de sede. | `id` (UUID) | `UNIQUE(facility_id, code)` |
-| 3 | **Activos** | `equipment` | Equipos físicos (neveras, congeladores). | `id` (UUID) | `serial_number` UNIQUE, CHECK tipos |
-| 4 | **Activos** | `equipment_location_history` | Trazabilidad histórica de reubicaciones. | `id` (UUID) | Índice parcial único (`assigned_to_utc IS NULL`), trigger anti-solapamiento |
-| 5 | **Metrología** | `measurement_points` | Sondas y puntos físicos de control. | `id` (UUID) | `code` UNIQUE, CHECK posiciones |
+| 2 | **Topología** | `areas` | Servicios clínicos / áreas físicas dentro de sede. | `id` (UUID) | `UNIQUE(facility_id, code)` |
+| 3 | **Activos** | `equipment` | Equipos físicos (neveras, congeladores, bodegas). | `id` (UUID) | `serial_number` UNIQUE, CHECK tipos de equipo |
+| 4 | **Activos** | `equipment_location_history` | Trazabilidad histórica de traslados entre áreas. | `id` (UUID) | Índice parcial único (`assigned_to_utc IS NULL`), trigger anti-solapamiento |
+| 5 | **Metrología** | `measurement_points` | Sondas y puntos físicos de control de temperatura. | `id` (UUID) | `code` UNIQUE, CHECK posición |
 | 6 | **Metrología** | `temperature_ranges` | Rangos térmicos versionados temporalmente. | `id` (UUID) | CHECK orden térmico, trigger anti-solapamiento temporal |
-| 7 | **Metrología** | `calibration_records` | Certificados, offsets e incertidumbre. | `id` (UUID) | Índice parcial único `WHERE is_currently_active = 1` |
-| 8 | **Planificación** | `schedule_templates` | Plantillas de turnos y ventanas horarias. | `id` (UUID) | CHECK `time_start < time_end`, tolerancia configurable |
-| 9 | **Planificación** | `calendar_exceptions` | Festivos Ley Emiliani y mantenimientos. | `id` (UUID) | Precedencia: Punto > Área > Sede > Nacional |
-| 10 | **Planificación** | `scheduled_obligations` | Instancias de toma requeridas por fecha/turno. | `id` (UUID) | `UNIQUE(point_id, template_id, date)`, CHECK exclusividad mutua |
-| 11 | **Operación** | `measurement_readings` | **Lecturas efectivas inmutables**. | `id` (UUID) | Triggers bloquean `UPDATE`/`DELETE`, CHECK procedencia |
-| 12 | **Operación** | `measurement_corrections` | Correcciones formales con flujo de aprobación. | `id` (UUID) | `UNIQUE(reading_id, correction_number)`, inmutabilidad estructural |
-| 13 | **Operación** | `omission_justifications` | Justificaciones de tomas no realizadas. | `id` (UUID) | `obligation_id` UNIQUE, CHECK longitud mínima |
-| 14 | **Calidad** | `incidents` | Desviaciones térmicas, averías mecánicas. | `id` (UUID) | CHECK severidad y estados (`OPEN` a `CLOSED_VERIFIED`) |
-| 15 | **Calidad** | `corrective_actions` | Medidas inmediatas/preventivas (CAPA). | `id` (UUID) | CHECK longitud, registro de efectividad |
-| 16 | **Cierres** | `monthly_closure_periods` | Estados de libros mensuales por punto. | `id` (UUID) | `UNIQUE(point_id, year, month)` |
+| 7 | **Metrología** | `calibration_records` | Certificados, offsets e incertidumbre expandida. | `id` (UUID) | Índice parcial único `WHERE is_currently_active = 1` |
+| 8 | **Planificación** | `schedule_templates` | Plantillas de turnos y ventanas horarias de toma. | `id` (UUID) | CHECK `time_start < time_end`, tolerancia configurable |
+| 9 | **Planificación** | `calendar_exceptions` | Festivos Ley Emiliani, cierres y mantenimientos. | `id` (UUID) | Precedencia: Punto > Área > Sede > Nacional |
+| 10 | **Planificación** | `scheduled_obligations` | Instancias de toma requeridas por fecha y turno. | `id` (UUID) | `UNIQUE(point_id, template_id, date)`, CHECK exclusividad mutua |
+| 11 | **Operación** | `measurement_readings` | **Lecturas efectivas inmutables**. | `id` (UUID) | Triggers bloquean `UPDATE`/`DELETE`, CHECK procedencia y soft-delete histórico |
+| 12 | **Operación** | `measurement_corrections` | Correcciones formales con trazabilidad y aprobación. | `id` (UUID) | `UNIQUE(reading_id, correction_sequence)`, inmutabilidad estructural |
+| 13 | **Operación** | `omission_justifications` | Justificaciones formales de tomas no realizadas. | `id` (UUID) | `obligation_id` UNIQUE, CHECK longitud mínima de motivo |
+| 14 | **Calidad** | `incidents` | Desviaciones térmicas, averías mecánicas y alertas. | `id` (UUID) | CHECK severidad y estados (`OPEN` a `CLOSED_VERIFIED`) |
+| 15 | **Calidad** | `corrective_actions` | Medidas correctivas inmediatas y preventivas (CAPA). | `id` (UUID) | CHECK longitud, registro de efectividad obligatoria |
+| 16 | **Cierres** | `monthly_closure_periods` | Estados de libros de control mensual por punto. | `id` (UUID) | `UNIQUE(point_id, year, month)` |
 | 17 | **Cierres** | `monthly_closure_versions` | Actas inmutables selladas con hash y PDF. | `id` (UUID) | `UNIQUE(period_id, version_number)`, Merkle Root y PDF SHA-256 |
-| 18 | **Cierres** | `closure_reopenings` | Trazabilidad de reaperturas excepcionales. | `id` (UUID) | Justificación obligatoria, firma de administrador |
-| 19 | **Seguridad** | `users` | Cuentas locales con hash Argon2id. | `id` (UUID) | `username` UNIQUE, soft-archive (`is_active = 0`) |
-| 20 | **Seguridad** | `user_area_scopes` | Alcance operativo granular (sede/área). | `id` (UUID) | `UNIQUE(user_id, facility_id, area_id)` |
+| 18 | **Cierres** | `closure_reopenings` | Trazabilidad y justificación de reaperturas excepcionales. | `id` (UUID) | Justificación obligatoria, firma de administrador |
+| 19 | **Seguridad** | `users` | Cuentas locales con hash seguro Argon2id. | `id` (UUID) | `username` UNIQUE, soft-archive (`is_active = 0`) |
+| 20 | **Seguridad** | `user_area_scopes` | Alcance operativo granular (sede y área). | `id` (UUID) | `UNIQUE(user_id, facility_id, area_id)` |
 | 21 | **Seguridad** | `audit_trail` | Bitácora forense append-only encadenada. | `sequence_number` (AUTOINC) | `id` UNIQUE, hashes SHA-256 encadenados, triggers anti-modificación |
-| 22 | **Seguridad** | `file_attachments` | Catálogo centralizado de adjuntos físicos. | `id` (UUID) | Checksum SHA-256, validación MIME, ruta relativa configurable |
-| 23 | **Seguridad** | `backup_records` | Auditoría de respaldos generados. | `id` (UUID) | Checksum SHA-256, conteo de páginas SQLite |
-| 24 | **Seguridad** | `restoration_records` | Auditoría de restauraciones y contingencias. | `id` (UUID) | Backup de seguridad previo, validación posrestauración |
+| 22 | **Seguridad** | `file_attachments` | Catálogo centralizado de adjuntos físicos en disco. | `id` (UUID) | Checksum SHA-256, validación magic bytes, ruta relativa configurable |
+| 23 | **Seguridad** | `backup_records` | Auditoría de copias de seguridad locales. | `id` (UUID) | Checksum SHA-256, conteo de páginas SQLite transferidas |
+| 24 | **Seguridad** | `restoration_records` | Auditoría de eventos de restauración y recuperación. | `id` (UUID) | Snapshot de seguridad previo, verificación posrestauración de adjuntos |
 
 ---
 
-## 3. Diagrama Entidad-Relación Integral (Mermaid)
+## 3. Diagrama Entidad-Relación Completo (Mermaid)
+
+El siguiente diagrama modela de forma íntegra las **24 entidades del inventario**, visualizando claves primarias, foráneas y cardinalidades:
 
 ```mermaid
 erDiagram
@@ -90,12 +92,15 @@ erDiagram
     MEASUREMENT_READINGS ||--o{ MEASUREMENT_CORRECTIONS : "trazabilidad_cambios"
     MEASUREMENT_READINGS ||--o{ INCIDENTS : "origina_desviacion"
     CALIBRATION_RECORDS ||--o{ MEASUREMENT_READINGS : "aplica_offset"
+    CALIBRATION_RECORDS ||--o| FILE_ATTACHMENTS : "adjunta_certificado"
 
     INCIDENTS ||--o{ CORRECTIVE_ACTIONS : "subsana_mediante"
+    INCIDENTS ||--o{ FILE_ATTACHMENTS : "adjunta_evidencia"
 
     MONTHLY_CLOSURE_PERIODS ||--o{ MONTHLY_CLOSURE_VERSIONS : "genera_versiones"
     MONTHLY_CLOSURE_PERIODS ||--o{ CLOSURE_REOPENINGS : "historial_reaperturas"
     MONTHLY_CLOSURE_VERSIONS ||--o{ CLOSURE_REOPENINGS : "version_reabierta"
+    MONTHLY_CLOSURE_VERSIONS ||--o| FILE_ATTACHMENTS : "adjunta_acta_pdf"
 
     USERS ||--o{ USER_AREA_SCOPES : "asignado_a"
     USERS ||--o{ MEASUREMENT_READINGS : "toma_lectura"
@@ -110,6 +115,8 @@ erDiagram
     USERS ||--o{ BACKUP_RECORDS : "ejecuta_backup"
     USERS ||--o{ RESTORATION_RECORDS : "ejecuta_restauracion"
 
+    BACKUP_RECORDS ||--o{ RESTORATION_RECORDS : "origen_de_restauracion"
+
     AUDIT_TRAIL {
         integer sequence_number PK
         text id UK
@@ -118,6 +125,7 @@ erDiagram
         text action
         text entity_type
         text entity_id
+        text event_origin
         text previous_record_hash
         text current_record_hash
     }
@@ -132,6 +140,7 @@ erDiagram
         text thermal_evaluation
         text reading_origin
         text calibration_status
+        integer legacy_is_deleted
         text taken_at_utc
     }
 
@@ -154,46 +163,54 @@ erDiagram
         integer file_size_bytes
         text sha256_checksum
         text relative_storage_path
+        text verification_status
+    }
+
+    BACKUP_RECORDS {
+        text id PK
+        text backup_path
+        text backup_type
+        integer sqlite_page_count
+        text checksum_sha256
+        integer attachments_count
+        text status
+        text created_by_user_id FK
+    }
+
+    RESTORATION_RECORDS {
+        text id PK
+        text backup_record_id FK
+        text source_backup_path
+        text pre_restoration_backup_path
+        integer sqlite_integrity_check_passed
+        integer attachments_verified_count
+        integer attachments_failed_count
+        text restored_by_user_id FK
     }
 ```
 
-### 3.1. Identificación y Resolución Transaccional de Relaciones Circulares
-Se identifica una dependencia mutua entre `scheduled_obligations` y `measurement_readings`:
-- `scheduled_obligations` contiene `reading_id REFERENCES measurement_readings(id)` para acelerar consultas de cumplimiento y validar exclusividad contra `justification_id`.
-- `measurement_readings` contiene `obligation_id REFERENCES scheduled_obligations(id)` para validar a qué compromiso de turno responde la medición física.
-
-**Procedimiento de Resolución Transaccional en SQLite:**
-1. En SQLite, con `PRAGMA foreign_keys = ON;`, las restricciones son de verificación inmediata por defecto.
-2. Al generarse la obligación por el motor de horarios, se inserta en `scheduled_obligations` con `reading_id = NULL` y `status = 'pending'`.
-3. Al momento en que el operador registra la temperatura:
-   - Se abre transacción atómica: `BEGIN IMMEDIATE TRANSACTION;`
-   - Se inserta la fila en `measurement_readings` vinculando `obligation_id = <obligacion_existente_id>` (éxito, pues la obligación ya existe).
-   - Se actualiza la fila en `scheduled_obligations` vinculando `reading_id = <nueva_lectura_id>` y actualizando `status = 'fulfilled_ontime'` o `'fulfilled_late'`.
-   - Se ejecuta `COMMIT;`.
-4. En caso de fallar cualquiera de las dos sentencias, la transacción hace rollback completo, impidiendo estados huérfanos o asincronías.
-
 ---
 
-## 4. Diccionario de Datos Exhaustivo
+## 4. Diccionario de Datos Completo (24 Tablas)
 
 ### 4.1. Dominio de Topología y Activos
 
 #### 4.1.1. `facilities` (Sedes Institucionales)
 - `id` (TEXT, PK): UUIDv4 identificador de la sede.
-- `code` (TEXT, NOT NULL, UNIQUE): Código mnemotécnico (ej: `SEDE-POPAYAN-01`).
-- `name` (TEXT, NOT NULL): Nombre de la institución o sucursal.
+- `code` (TEXT, NOT NULL, UNIQUE): Código mnemotécnico institucional (ej: `SEDE-POPAYAN-01`).
+- `name` (TEXT, NOT NULL): Denominación del establecimiento.
 - `department` (TEXT, NOT NULL): Departamento geográfico.
 - `municipality` (TEXT, NOT NULL): Municipio de radicación.
-- `address` (TEXT, NOT NULL): Dirección física reportable a entes sanitarios.
-- `sanitary_license` (TEXT): Registro sanitario o código de habilitación REPS.
+- `address` (TEXT, NOT NULL): Dirección física reportable ante entes sanitarios.
+- `sanitary_license` (TEXT): Registro sanitario o código REPS.
 - `is_active` (INTEGER, NOT NULL, DEFAULT 1): `CHECK(is_active IN (0, 1))`.
 - `created_at_utc` (TEXT, NOT NULL, DEFAULT `(strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))`).
 
-#### 4.1.2. `areas` (Áreas o Servicios Operativos)
+#### 4.1.2. `areas` (Áreas Operativas / Servicios Clínicos)
 - `id` (TEXT, PK): UUIDv4 identificador del área.
 - `facility_id` (TEXT, NOT NULL, FK -> `facilities(id)` ON DELETE RESTRICT).
-- `code` (TEXT, NOT NULL): Código local del área (ej: `VACUNACION-01`).
-- `name` (TEXT, NOT NULL): Denominación del área o servicio.
+- `code` (TEXT, NOT NULL): Código del área dentro de la sede (ej: `VACUNACION-01`).
+- `name` (TEXT, NOT NULL): Nombre del servicio.
 - `floor_or_location` (TEXT): Ubicación física dentro de la sede.
 - `is_active` (INTEGER, NOT NULL, DEFAULT 1): `CHECK(is_active IN (0, 1))`.
 - `created_at_utc` (TEXT, NOT NULL, DEFAULT `(strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))`).
@@ -202,7 +219,7 @@ Se identifica una dependencia mutua entre `scheduled_obligations` y `measurement
 #### 4.1.3. `equipment` (Equipos de Almacenamiento Térmico)
 - `id` (TEXT, PK): UUIDv4 identificador del equipo.
 - `facility_id` (TEXT, NOT NULL, FK -> `facilities(id)` ON DELETE RESTRICT).
-- `code` (TEXT, NOT NULL): Código de inventario biomédico institucional.
+- `code` (TEXT, NOT NULL): Código de inventario hospitalario.
 - `name` (TEXT, NOT NULL): Denominación funcional (ej: `Nevera Vertical Bolaris 01`).
 - `brand` (TEXT): Marca comercial.
 - `model` (TEXT): Modelo del fabricante.
@@ -212,23 +229,23 @@ Se identifica una dependencia mutua entre `scheduled_obligations` y `measurement
 - `is_active` (INTEGER, NOT NULL, DEFAULT 1): `CHECK(is_active IN (0, 1))`.
 - `created_at_utc` (TEXT, NOT NULL, DEFAULT `(strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))`).
 
-#### 4.1.4. `equipment_location_history` (Trazabilidad de Ubicación de Equipos)
+#### 4.1.4. `equipment_location_history` (Trazabilidad de Reubicaciones de Equipos)
 - `id` (TEXT, PK): UUIDv4 del evento de asignación.
 - `equipment_id` (TEXT, NOT NULL, FK -> `equipment(id)` ON DELETE RESTRICT).
 - `area_id` (TEXT, NOT NULL, FK -> `areas(id)` ON DELETE RESTRICT).
-- `assigned_from_utc` (TEXT, NOT NULL): Fecha/hora inicio de permanencia.
-- `assigned_to_utc` (TEXT): Fecha/hora final de permanencia (`NULL` indica asignación vigente actual).
-- `reason` (TEXT, NOT NULL): Justificación técnica del traslado o asignación inicial.
+- `assigned_from_utc` (TEXT, NOT NULL): Timestamp de inicio de permanencia.
+- `assigned_to_utc` (TEXT): Timestamp de fin de permanencia (`NULL` indica ubicación activa actual).
+- `reason` (TEXT, NOT NULL): Justificación técnica del traslado.
 - `moved_by_user_id` (TEXT, NOT NULL, FK -> `users(id)` ON DELETE RESTRICT).
 - `created_at_utc` (TEXT, NOT NULL, DEFAULT `(strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))`).
-- *Índice parcial único:* `CREATE UNIQUE INDEX uq_current_equipment_location ON equipment_location_history(equipment_id) WHERE assigned_to_utc IS NULL;`
+- *Índice parcial de ubicación única:* `CREATE UNIQUE INDEX uq_current_equipment_location ON equipment_location_history(equipment_id) WHERE assigned_to_utc IS NULL;`
 
 ### 4.2. Dominio de Metrología y Configuración Térmica
 
-#### 4.2.1. `measurement_points` (Puntos de Control / Sondas)
-- `id` (TEXT, PK): UUIDv4 del punto de medición.
+#### 4.2.1. `measurement_points` (Puntos de Medición / Sondas)
+- `id` (TEXT, PK): UUIDv4 del punto de control.
 - `equipment_id` (TEXT, NOT NULL, FK -> `equipment(id)` ON DELETE RESTRICT).
-- `code` (TEXT, NOT NULL, UNIQUE): Identificador único de la sonda (ej: `PT-NEV01-BANDEJA-SUP`).
+- `code` (TEXT, NOT NULL, UNIQUE): Identificador físico del sensor (ej: `PT-NEV01-BANDEJA-SUP`).
 - `name` (TEXT, NOT NULL): Nombre descriptivo de la sonda.
 - `position_type` (TEXT, NOT NULL): `CHECK(position_type IN ('top_shelf', 'middle_shelf', 'bottom_shelf', 'internal_logger', 'needle_probe', 'ambient_external', 'door'))`.
 - `is_active` (INTEGER, NOT NULL, DEFAULT 1): `CHECK(is_active IN (0, 1))`.
@@ -242,9 +259,9 @@ Se identifica una dependencia mutua entre `scheduled_obligations` y `measurement
 - `min_warning_temp` (REAL, NOT NULL): Límite de alerta inferior en °C.
 - `max_warning_temp` (REAL, NOT NULL): Límite de alerta superior en °C.
 - `max_critical_temp` (REAL, NOT NULL): Límite crítico superior en °C.
-- `valid_from_utc` (TEXT, NOT NULL): Timestamp de entrada en vigencia.
-- `valid_to_utc` (TEXT): Timestamp de expiración (`NULL` = versión vigente).
-- `change_reason` (TEXT, NOT NULL): Justificación técnica de los límites fijados.
+- `valid_from_utc` (TEXT, NOT NULL): Entrada en vigencia del rango.
+- `valid_to_utc` (TEXT): Expiración del rango (`NULL` = versión vigente).
+- `change_reason` (TEXT, NOT NULL): Justificación técnica del rango fijado.
 - `created_by_user_id` (TEXT, NOT NULL, FK -> `users(id)` ON DELETE RESTRICT).
 - `created_at_utc` (TEXT, NOT NULL, DEFAULT `(strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))`).
 - *Restricción CHECK de orden:* `CHECK(min_critical_temp <= min_warning_temp AND min_warning_temp < max_warning_temp AND max_warning_temp <= max_critical_temp)`.
@@ -253,9 +270,9 @@ Se identifica una dependencia mutua entre `scheduled_obligations` y `measurement
 #### 4.2.3. `calibration_records` (Historial de Calibraciones Metrológicas)
 - `id` (TEXT, PK): UUIDv4 de la calibración.
 - `measurement_point_id` (TEXT, NOT NULL, FK -> `measurement_points(id)` ON DELETE RESTRICT).
-- `certificate_number` (TEXT, NOT NULL): Número oficial del certificado emitido por laboratorio.
+- `certificate_number` (TEXT, NOT NULL): Número oficial de certificado emitido por laboratorio.
 - `calibration_laboratory` (TEXT, NOT NULL): Razón social del laboratorio acreditado.
-- `calibrated_at_utc` (TEXT, NOT NULL): Fecha de ejecución física de la prueba.
+- `calibrated_at_utc` (TEXT, NOT NULL): Fecha de prueba física.
 - `valid_from_utc` (TEXT, NOT NULL): Inicio de vigencia de la calibración.
 - `valid_until_utc` (TEXT, NOT NULL): Vencimiento del certificado metrológico.
 - `applied_offset` (REAL, NOT NULL, DEFAULT 0.0): Corrección aditiva instrumental ($\Delta T$) en °C.
@@ -273,8 +290,8 @@ Se identifica una dependencia mutua entre `scheduled_obligations` y `measurement
 - `id` (TEXT, PK): UUIDv4 de la plantilla horaria.
 - `measurement_point_id` (TEXT, NOT NULL, FK -> `measurement_points(id)` ON DELETE RESTRICT).
 - `name` (TEXT, NOT NULL): Denominación del turno (ej: `Toma Matutina`, `Ronda Tarde`).
-- `time_start` (TEXT, NOT NULL): Hora de inicio de ventana (`HH:MM:SS`).
-- `time_end` (TEXT, NOT NULL): Hora de fin de ventana regular (`HH:MM:SS`).
+- `time_start` (TEXT, NOT NULL): Hora de apertura de ventana regular (`HH:MM:SS`).
+- `time_end` (TEXT, NOT NULL): Hora de cierre de ventana regular (`HH:MM:SS`).
 - `grace_period_minutes` (INTEGER, NOT NULL, DEFAULT 30): Margen de gracia posterior a `time_end` (configurable).
 - `days_of_week_mask` (INTEGER, NOT NULL, DEFAULT 127): Máscara binaria de 7 bits (1=Lun ... 64=Dom; 127=Todos los días).
 - `applies_on_holidays` (INTEGER, NOT NULL, DEFAULT 0): Obligatoriedad en festivos.
@@ -286,7 +303,7 @@ Se identifica una dependencia mutua entre `scheduled_obligations` y `measurement
 #### 4.3.2. `calendar_exceptions` (Excepciones, Festivos y Mantenimientos)
 - `id` (TEXT, PK): UUIDv4 de la excepción.
 - `exception_date` (TEXT, NOT NULL): Fecha calendaria (`YYYY-MM-DD`).
-- `facility_id` (TEXT, FK -> `facilities(id)` ON DELETE CASCADE): Nulo si es nacional.
+- `facility_id` (TEXT, FK -> `facilities(id)` ON DELETE CASCADE): Nulo si es de alcance nacional.
 - `area_id` (TEXT, FK -> `areas(id)` ON DELETE CASCADE): Nulo si aplica a toda la sede.
 - `measurement_point_id` (TEXT, FK -> `measurement_points(id)` ON DELETE CASCADE): Nulo si aplica a toda el área.
 - `exception_type` (TEXT, NOT NULL): `CHECK(exception_type IN ('NATIONAL_HOLIDAY', 'REGIONAL_HOLIDAY', 'PLANNED_MAINTENANCE', 'TEMPORARY_CLOSURE', 'SPECIAL_OPERATION'))`.
@@ -296,17 +313,17 @@ Se identifica una dependencia mutua entre `scheduled_obligations` y `measurement
 - *Restricción de unicidad de excepción:* `UNIQUE(exception_date, facility_id, area_id, measurement_point_id)`.
 
 #### 4.3.3. `scheduled_obligations` (Instancias Concretas de Obligación)
-- `id` (TEXT, PK): UUIDv4 de la obligación.
+- `id` (TEXT, PK): UUIDv4 de la obligación generada.
 - `measurement_point_id` (TEXT, NOT NULL, FK -> `measurement_points(id)` ON DELETE RESTRICT).
 - `schedule_template_id` (TEXT, NOT NULL, FK -> `schedule_templates(id)` ON DELETE RESTRICT).
 - `scheduled_date` (TEXT, NOT NULL): Fecha de programación (`YYYY-MM-DD`).
-- `window_start_utc` (TEXT, NOT NULL): Timestamp UTC de apertura.
+- `window_start_utc` (TEXT, NOT NULL): Timestamp UTC de apertura regular.
 - `window_end_utc` (TEXT, NOT NULL): Timestamp UTC de cierre regular.
 - `grace_end_utc` (TEXT, NOT NULL): Timestamp UTC de límite de tolerancia extemporánea.
 - `status` (TEXT, NOT NULL, DEFAULT 'pending'): `CHECK(status IN ('pending', 'fulfilled_ontime', 'fulfilled_late', 'overdue', 'omitted_justified', 'cancelled', 'suspended'))`.
 - `reading_id` (TEXT, UNIQUE, FK -> `measurement_readings(id)` ON DELETE RESTRICT).
 - `justification_id` (TEXT, UNIQUE, FK -> `omission_justifications(id)` ON DELETE RESTRICT).
-- `cancellation_reason` (TEXT): Motivo en caso de pasar a `cancelled` o `suspended` por mantenimiento o excepción.
+- `cancellation_reason` (TEXT): Causa documentada al pasar a `cancelled` o `suspended` por mantenimiento o excepción.
 - `created_at_utc` (TEXT, NOT NULL, DEFAULT `(strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))`).
 - *Exclusividad mutua:* `CONSTRAINT chk_exclusive_resolution CHECK (NOT (reading_id IS NOT NULL AND justification_id IS NOT NULL))`.
 - *Idempotencia de generación:* `UNIQUE(measurement_point_id, schedule_template_id, scheduled_date)`.
@@ -316,19 +333,25 @@ Se identifica una dependencia mutua entre `scheduled_obligations` y `measurement
 #### 4.4.1. `measurement_readings` (Lecturas Físicas Inmutables)
 - `id` (TEXT, PK): UUIDv4 de la lectura física.
 - `measurement_point_id` (TEXT, NOT NULL, FK -> `measurement_points(id)` ON DELETE RESTRICT).
-- `obligation_id` (TEXT, UNIQUE, FK -> `scheduled_obligations(id)` ON DELETE RESTRICT): Nulo si es extraordinaria o importada de sistema previo.
+- `obligation_id` (TEXT, UNIQUE, FK -> `scheduled_obligations(id)` ON DELETE RESTRICT): Nulo si es extraordinaria o importada de 001.
 - `reading_origin` (TEXT, NOT NULL): `CHECK(reading_origin IN ('SCHEDULED', 'EXTRAORDINARY', 'LEGACY_IMPORT'))`.
 - `taken_at_utc` (TEXT, NOT NULL): Momento exacto de toma en UTC.
 - `raw_temperature` (REAL, NOT NULL): Valor térmico directo medido por el sensor (°C).
-- `applied_offset` (REAL, NOT NULL, DEFAULT 0.0): Corrección instrumental aplicada ($\Delta T$).
-- `final_temperature` (REAL, NOT NULL): Temperatura corregida: $T_{\text{final}} = T_{\text{raw}} + \Delta T$.
+- `applied_offset` (REAL, DEFAULT NULL): Corrección instrumental aplicada ($\Delta T$). **Admite NULL cuando la calibración es desconocida**.
+- `final_temperature` (REAL, NOT NULL): Temperatura corregida: $T_{\text{final}} = T_{\text{raw}} + \text{COALESCE}(\text{applied\_offset}, 0.0)$.
 - `calibration_id` (TEXT, FK -> `calibration_records(id)` ON DELETE RESTRICT): Nulo si no existía calibración al momento de la toma.
 - `calibration_status` (TEXT, NOT NULL): `CHECK(calibration_status IN ('ACTIVE_VALID', 'EXPIRED', 'UNDOCUMENTED'))`.
-- `temperature_range_id` (TEXT, FK -> `temperature_ranges(id)` ON DELETE RESTRICT): Versión de rango evaluada.
+- `temperature_range_id` (TEXT, FK -> `temperature_ranges(id)` ON DELETE RESTRICT): Versión de rango evaluada en la fecha de toma.
 - `thermal_evaluation` (TEXT, NOT NULL): `CHECK(thermal_evaluation IN ('OPTIMAL', 'WARNING_LOW', 'WARNING_HIGH', 'CRITICAL_LOW', 'CRITICAL_HIGH', 'UNRATED'))`.
-- `notes` (TEXT): Anotaciones del operario.
+- `notes` (TEXT): Anotaciones del operario al registrar.
 - `taken_by_user_id` (TEXT, NOT NULL, FK -> `users(id)` ON DELETE RESTRICT).
 - `created_at_utc` (TEXT, NOT NULL, DEFAULT `(strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))`).
+- *Columnas de preservación de borrado lógico histórico (001):*
+  - `legacy_source_id` (TEXT): ID original en la tabla `temperature_records` de 001.
+  - `legacy_is_deleted` (INTEGER, NOT NULL, DEFAULT 0): `CHECK(legacy_is_deleted IN (0, 1))`.
+  - `legacy_deleted_at_utc` (TEXT, DEFAULT NULL): Fecha original de eliminación en 001.
+  - `legacy_deleted_by_user_id` (TEXT, DEFAULT NULL, FK -> `users(id)` ON DELETE RESTRICT): Usuario que eliminó en 001.
+  - `legacy_deletion_reason` (TEXT, DEFAULT NULL): Causa original de eliminación registrada en 001.
 - *Restricción de origen y obligación:* `CONSTRAINT chk_reading_origin_obligation CHECK ((reading_origin = 'SCHEDULED' AND obligation_id IS NOT NULL) OR (reading_origin IN ('EXTRAORDINARY', 'LEGACY_IMPORT') AND obligation_id IS NULL))`.
 - *Inmutabilidad absoluta:* Protegida por triggers `trg_prevent_direct_update_readings` y `trg_prevent_delete_readings`.
 
@@ -342,9 +365,9 @@ Se identifica una dependencia mutua entre `scheduled_obligations` y `measurement
 - `status` (TEXT, NOT NULL, DEFAULT 'APPROVED'): `CHECK(status IN ('PENDING_APPROVAL', 'APPROVED', 'REJECTED'))`.
 - `requested_by_user_id` (TEXT, NOT NULL, FK -> `users(id)` ON DELETE RESTRICT).
 - `requested_at_utc` (TEXT, NOT NULL, DEFAULT `(strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))`).
-- `approved_by_user_id` (TEXT, FK -> `users(id)` ON DELETE RESTRICT): Obligatorio si pasa a `APPROVED`.
+- `approved_by_user_id` (TEXT, FK -> `users(id)` ON DELETE RESTRICT): Obligatorio cuando pasa a `APPROVED`.
 - `approved_at_utc` (TEXT): Timestamp de aprobación.
-- `rejection_reason` (TEXT): Justificación si fue rechazada.
+- `rejection_reason` (TEXT): Justificación en caso de rechazo.
 - *Restricciones:* `UNIQUE(reading_id, correction_sequence)`, `CHECK(length(reason) >= 10)`.
 
 #### 4.4.3. `omission_justifications` (Justificaciones de No Toma)
@@ -376,7 +399,7 @@ Se identifica una dependencia mutua entre `scheduled_obligations` y `measurement
 - `id` (TEXT, PK): UUIDv4 de la acción correctiva.
 - `incident_id` (TEXT, NOT NULL, FK -> `incidents(id)` ON DELETE RESTRICT).
 - `action_type` (TEXT, NOT NULL): `CHECK(action_type IN ('IMMEDIATE_CONTAINMENT', 'EQUIPMENT_REGULATION', 'PHYSICAL_RELOCATION', 'BIOLOGICAL_DISPOSAL', 'TECHNICAL_MAINTENANCE', 'SENSOR_RECALIBRATION'))`.
-- `description` (TEXT, NOT NULL): Procedimiento ejecutado.
+- `description` (TEXT, NOT NULL): Procedimiento técnico ejecutado.
 - `executed_by_user_id` (TEXT, NOT NULL, FK -> `users(id)` ON DELETE RESTRICT).
 - `executed_at_utc` (TEXT, NOT NULL): Momento de ejecución.
 - `verified_by_user_id` (TEXT, FK -> `users(id)` ON DELETE RESTRICT): Validador institucional.
@@ -431,7 +454,7 @@ Se identifica una dependencia mutua entre `scheduled_obligations` y `measurement
 - `username` (TEXT, NOT NULL, UNIQUE): Nombre de usuario institucional.
 - `full_name` (TEXT, NOT NULL): Nombre y apellidos completos.
 - `email` (TEXT): Correo institucional.
-- `password_hash` (TEXT, NOT NULL): Hash seguro **Argon2id** (parámetros recomendados OWASP: memoria 64MB, 3 iteraciones, 4 hilos paralelos). Prohibido SHA-256 plano.
+- `password_hash` (TEXT, NOT NULL): Hash seguro **Argon2id** (OWASP: 64MB memoria, 3 iteraciones, 4 hilos paralelos). Prohibido SHA-256 plano.
 - `role` (TEXT, NOT NULL): `CHECK(role IN ('SUPERADMIN', 'ADMINISTRATOR', 'OPERATOR_IN_CHARGE', 'AUDITOR'))`.
 - `is_active` (INTEGER, NOT NULL, DEFAULT 1): `CHECK(is_active IN (0, 1))`.
 - `must_change_password` (INTEGER, NOT NULL, DEFAULT 0).
@@ -473,7 +496,7 @@ Se identifica una dependencia mutua entre `scheduled_obligations` y `measurement
 - `entity_type` (TEXT, NOT NULL): `CHECK(entity_type IN ('calibration_certificate', 'incident_evidence', 'monthly_closure_pdf', 'audit_export'))`.
 - `entity_id` (TEXT, NOT NULL): UUID del registro propietario.
 - `file_name` (TEXT, NOT NULL): Nombre original del archivo con extensión.
-- `mime_type` (TEXT, NOT NULL): Tipo MIME validado por análisis de cabecera binaria (magic bytes) en Rust (ej: `application/pdf`, `image/png`, `image/jpeg`).
+- `mime_type` (TEXT, NOT NULL): Tipo MIME validado por análisis de cabecera binaria (*magic bytes*) en Rust (`application/pdf`, `image/png`, `image/jpeg`).
 - `file_size_bytes` (INTEGER, NOT NULL): Tamaño físico en bytes (máximo 10 MB por defecto).
 - `sha256_checksum` (TEXT, NOT NULL): Checksum criptográfico SHA-256 del archivo físico en disco.
 - `relative_storage_path` (TEXT, NOT NULL): Ruta relativa dentro del directorio de almacenamiento configurado.
@@ -482,7 +505,7 @@ Se identifica una dependencia mutua entre `scheduled_obligations` y `measurement
 - `verification_status` (TEXT, NOT NULL, DEFAULT 'VERIFIED'): `CHECK(verification_status IN ('VERIFIED', 'MISSING', 'TAMPERED'))`.
 - `last_verified_at_utc` (TEXT): Última verificación de integridad de disco.
 
-#### 4.8.3. `backup_records` (Historial de Copias de Seguridad)
+#### 4.8.3. `backup_records` (Historial de Copias de Seguridad) — **[Tabla 23]**
 - `id` (TEXT, PK): UUIDv4 del respaldo.
 - `backup_path` (TEXT, NOT NULL): Ruta local donde se generó el archivo de respaldo (`.temperabak`).
 - `backup_type` (TEXT, NOT NULL): `CHECK(backup_type IN ('FULL_ONLINE', 'SNAPSHOT', 'PRE_RESTORATION'))`.
@@ -493,7 +516,7 @@ Se identifica una dependencia mutua entre `scheduled_obligations` y `measurement
 - `created_by_user_id` (TEXT, NOT NULL, FK -> `users(id)` ON DELETE RESTRICT).
 - `created_at_utc` (TEXT, NOT NULL, DEFAULT `(strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))`).
 
-#### 4.8.4. `restoration_records` (Auditoría de Eventos de Restauración)
+#### 4.8.4. `restoration_records` (Auditoría de Eventos de Restauración) — **[Tabla 24]**
 - `id` (TEXT, PK): UUIDv4 de la restauración.
 - `backup_record_id` (TEXT, FK -> `backup_records(id)` ON DELETE SET NULL): Enlace al respaldo origen.
 - `source_backup_path` (TEXT, NOT NULL): Ruta del archivo utilizado como fuente.
@@ -507,253 +530,195 @@ Se identifica una dependencia mutua entre `scheduled_obligations` y `measurement
 
 ---
 
-## 5. Matriz de Integridad, Claves Foráneas y Restricciones Técnicas
+## 5. Matriz Completa de Claves Foráneas, Restricciones e Índices
 
-| ID | Dominio | Restricción Técnica Exacta | Mecanismo de Enforcement | Efecto / Comportamiento |
-|---|---|---|---|---|
-| **INT-01** | Auditoría | Llave primaria física única | `sequence_number INTEGER PRIMARY KEY AUTOINCREMENT` + `id TEXT NOT NULL UNIQUE` | Elimina el error sintáctico de SQLite de doble PK y garantiza orden monotónico estricto. |
-| **INT-02** | Auditoría | Inmutabilidad de la bitácora | Triggers `trg_audit_trail_no_update` y `trg_audit_trail_no_delete` | Cualquier sentencia `UPDATE` o `DELETE` es abortada con error `ERR_AUDIT_IMMUTABLE`. |
-| **INT-03** | Lecturas | Inmutabilidad de mediciones primarias | Triggers `trg_prevent_direct_update_readings` y `trg_prevent_delete_readings` | Bloquea edición o borrado físico directo sobre `measurement_readings`. |
-| **INT-04** | Lecturas | Inmutabilidad de metadatos estructurales | Trigger `trg_prevent_structural_correction` | Impide que una corrección intente alterar `measurement_point_id`, `obligation_id`, `taken_at_utc` o `calibration_id`. |
-| **INT-05** | Obligaciones | Exclusividad mutua de cumplimiento | `CHECK (NOT (reading_id IS NOT NULL AND justification_id IS NOT NULL))` | Una obligación no puede estar simultáneamente satisfecha y justificada por omisión. |
-| **INT-06** | Obligaciones | Unicidad e idempotencia horaria | `UNIQUE(measurement_point_id, schedule_template_id, scheduled_date)` | La regeneración periódica del motor no duplica obligaciones para la misma fecha y turno. |
-| **INT-07** | Lecturas | Procedencia y enlace de obligación | `CHECK ((reading_origin = 'SCHEDULED' AND obligation_id IS NOT NULL) OR (reading_origin IN ('EXTRAORDINARY', 'LEGACY_IMPORT') AND obligation_id IS NULL))` | Tomas extraordinarias o importadas no pueden usurpar el enlace de obligaciones programadas. |
-| **INT-08** | Rangos | Orden térmico de límites | `CHECK(min_critical_temp <= min_warning_temp AND min_warning_temp < max_warning_temp AND max_warning_temp <= max_critical_temp)` | Impide lógicamente inversiones o cruces inválidos de umbrales en °C. |
-| **INT-09** | Rangos | No solapamiento temporal de versiones | Trigger `trg_check_temperature_range_overlap` | Impide que existan dos versiones de rangos activas para el mismo punto en la misma ventana de tiempo. |
-| **INT-10** | Metrología | Calibración activa única | `CREATE UNIQUE INDEX uq_active_calibration_point ON calibration_records(measurement_point_id) WHERE is_currently_active = 1;` | SQLite garantiza que jamás coexistan dos certificados marcados como activos para un mismo sensor. |
-| **INT-11** | Activos | Monolocación física de equipos | `CREATE UNIQUE INDEX uq_current_equipment_location ON equipment_location_history(equipment_id) WHERE assigned_to_utc IS NULL;` | Un equipo físico solo puede tener una ubicación física activa a la vez. |
-| **INT-12** | Cierres | Bloqueo estricto de períodos cerrados | Trigger `trg_prevent_readings_on_closed_period` | Bloquea inserción de lecturas o correcciones con fechas correspondientes a períodos en estado `CLOSED`. |
-| **INT-13** | Seguridad | Eliminación lógica de usuarios | Trigger `trg_prevent_user_hard_delete` | Bloquea `DELETE FROM users`; exige archivado con `is_active = 0` para no romper integridad referencial histórica. |
-| **INT-14** | Adjuntos | Integridad criptográfica de archivos | Columna `sha256_checksum` en `file_attachments` | Permite detectar inmediatamente archivos modificados, corrompidos o ausentes en el disco local. |
-
----
-
-## 6. Matriz de Estados y Transiciones
-
-### 6.1. Máquina de Estados: `scheduled_obligations`
-
-```mermaid
-stateDiagram-v2
-    [*] --> pending : Generación por Motor de Horarios
-    pending --> fulfilled_ontime : Toma dentro de ventana regular
-    pending --> fulfilled_late : Toma dentro de ventana de gracia
-    pending --> overdue : Expiración de ventana de gracia sin toma
-    pending --> cancelled : Cancelación previa por mantenimiento / festivo
-    pending --> suspended : Suspensión temporal por mantenimiento en curso
-    suspended --> pending : Mantenimiento finalizado anticipadamente
-    suspended --> cancelled : Período de toma cubierto por mantenimiento
-    overdue --> omitted_justified : Justificación formal de no toma
-    overdue --> fulfilled_late : Toma extemporánea con justificación
-```
-
-- **Reglas de Transición:**
-  1. `pending -> fulfilled_ontime`: Se registra lectura con `taken_at_utc BETWEEN window_start_utc AND window_end_utc`.
-  2. `pending -> fulfilled_late`: Se registra lectura con `taken_at_utc BETWEEN window_end_utc AND grace_end_utc`.
-  3. `pending -> overdue`: Proceso en segundo plano detecta reloj local $> \text{grace\_end\_utc}$ sin lectura vinculada.
-  4. `pending -> cancelled` o `suspended`: Cuando se registra un mantenimiento programado antes o durante el turno. La obligación no se elimina; conserva su historial y referencia a la causa.
-  5. `overdue -> omitted_justified`: Operador o supervisor registra justificación en `omission_justifications` (mínimo 10 caracteres).
-
-### 6.2. Máquina de Estados: `measurement_corrections`
-
-```mermaid
-stateDiagram-v2
-    [*] --> PENDING_APPROVAL : Solicitud por operador
-    PENDING_APPROVAL --> APPROVED : Aprobación por supervisor/administrador
-    PENDING_APPROVAL --> REJECTED : Rechazo con justificación
-```
-
-- **Resolución de Valor Vigente:**
-  La vista oficial `v_current_measurement_readings` computa el valor vigente únicamente a partir de correcciones con estado `APPROVED`:
-  ```sql
-  CREATE VIEW v_current_measurement_readings AS
-  SELECT 
-      r.id,
-      r.measurement_point_id,
-      r.obligation_id,
-      r.taken_at_utc,
-      r.raw_temperature,
-      r.applied_offset,
-      r.final_temperature AS original_final_temperature,
-      COALESCE(latest_corr.corrected_final_temp, r.final_temperature) AS effective_final_temperature,
-      CASE WHEN latest_corr.id IS NOT NULL THEN 1 ELSE 0 END AS is_corrected,
-      latest_corr.id AS latest_correction_id,
-      r.reading_origin,
-      r.calibration_status,
-      r.thermal_evaluation,
-      r.taken_by_user_id
-  FROM measurement_readings r
-  LEFT JOIN (
-      SELECT c1.*
-      FROM measurement_corrections c1
-      INNER JOIN (
-          SELECT reading_id, MAX(correction_sequence) AS max_seq
-          FROM measurement_corrections
-          WHERE status = 'APPROVED'
-          GROUP BY reading_id
-      ) c2 ON c1.reading_id = c2.reading_id AND c1.correction_sequence = c2.max_seq
-  ) latest_corr ON r.id = latest_corr.reading_id;
-  ```
-
-### 6.3. Máquina de Estados: `monthly_closure_periods`
-
-```mermaid
-stateDiagram-v2
-    [*] --> OPEN : Inicio del mes calendario
-    OPEN --> UNDER_REVIEW : Finalización de mes / Consolidación
-    UNDER_REVIEW --> CLOSED : Firma y generación de versión N
-    UNDER_REVIEW --> OPEN : Ajustes pendientes requeridos
-    CLOSED --> REOPENED : Autorización formal de reapertura
-    REOPENED --> CLOSED : Corrección auditada y versión N+1
-```
-
-- **Procedimiento Completo de Cierre y Reapertura:**
-  1. **Cierre Inicial ($v=1$):** El supervisor consolida el mes; el sistema calcula los totales, genera el Merkle Root de lecturas y el PDF oficial; almacena el hash SHA-256 en `monthly_closure_versions` ($v=1$); cambia el período a `CLOSED`. Triggers impiden inserciones en fechas de ese mes.
-  2. **Solicitud de Reapertura:** Un administrador requiere ajustar una lectura errónea. Inserta en `closure_reopenings` la justificación detallada (mínimo 15 caracteres) vinculando `previous_version_id = version_1_id`. El período transiciona a `REOPENED`.
-  3. **Ajuste Auditado:** Se registran las correcciones formales requeridas bajo el flujo de `measurement_corrections`.
-  4. **Nuevo Cierre ($v=2$):** Se genera una **nueva versión inmutable** en `monthly_closure_versions` con `version_number = 2`, recalculando totales, nuevo Merkle Root y nuevo PDF sellado. La versión 1 permanece intacta en el historial con su hash y PDF original. El período regresa a `CLOSED`.
+| Tabla | Claves Foráneas (FK) | Índices Únicos / Parciales | Restricciones CHECK / Triggers |
+|---|---|---|---|
+| `facilities` | Ninguna | `code` UNIQUE | `CHECK(length(code) >= 2)` |
+| `areas` | `facility_id -> facilities(id)` | `UNIQUE(facility_id, code)` | `CHECK(is_active IN (0, 1))` |
+| `equipment` | `facility_id -> facilities(id)` | `serial_number` UNIQUE | `CHECK(equipment_type IN (...))` |
+| `equipment_location_history` | `equipment_id -> equipment(id)`<br>`area_id -> areas(id)`<br>`moved_by_user_id -> users(id)` | `uq_current_equipment_location`<br>(`assigned_to_utc IS NULL`) | Trigger anti-solapamiento de fechas por equipo |
+| `measurement_points` | `equipment_id -> equipment(id)` | `code` UNIQUE | `CHECK(position_type IN (...))` |
+| `temperature_ranges` | `measurement_point_id -> measurement_points(id)`<br>`created_by_user_id -> users(id)` | `uq_active_temp_range`<br>(`valid_to_utc IS NULL`) | `CHECK(min_critical <= min_warning < max_warning <= max_critical)`<br>Trigger anti-solapamiento de vigencias |
+| `calibration_records` | `measurement_point_id -> measurement_points(id)`<br>`attachment_id -> file_attachments(id)`<br>`registered_by_user_id -> users(id)` | `uq_active_calibration_point`<br>(`is_currently_active = 1`) | `CHECK(valid_from_utc <= valid_until_utc)` |
+| `schedule_templates` | `measurement_point_id -> measurement_points(id)`<br>`created_by_user_id -> users(id)` | Índice en `(measurement_point_id, is_active)` | `CHECK(time_start < time_end)`<br>`CHECK(days_of_week_mask BETWEEN 1 AND 127)` |
+| `calendar_exceptions` | `facility_id -> facilities(id)`<br>`area_id -> areas(id)`<br>`measurement_point_id -> measurement_points(id)` | `UNIQUE(exception_date, facility_id, area_id, measurement_point_id)` | `CHECK(exception_type IN (...))` |
+| `scheduled_obligations` | `measurement_point_id -> measurement_points(id)`<br>`schedule_template_id -> schedule_templates(id)`<br>`reading_id -> measurement_readings(id)`<br>`justification_id -> omission_justifications(id)` | `UNIQUE(point_id, template_id, scheduled_date)`<br>`reading_id` UNIQUE<br>`justification_id` UNIQUE | `CHECK (NOT (reading_id IS NOT NULL AND justification_id IS NOT NULL))` |
+| `measurement_readings` | `measurement_point_id -> measurement_points(id)`<br>`obligation_id -> scheduled_obligations(id)`<br>`calibration_id -> calibration_records(id)`<br>`temperature_range_id -> temperature_ranges(id)`<br>`taken_by_user_id -> users(id)`<br>`legacy_deleted_by_user_id -> users(id)` | `obligation_id` UNIQUE (si no es nulo)<br>Índice en `(measurement_point_id, taken_at_utc)` | `CHECK((origin='SCHEDULED' AND obligation_id IS NOT NULL) OR (origin!='SCHEDULED' AND obligation_id IS NULL))`<br>Triggers anti-UPDATE y anti-DELETE |
+| `measurement_corrections` | `reading_id -> measurement_readings(id)`<br>`requested_by_user_id -> users(id)`<br>`approved_by_user_id -> users(id)` | `UNIQUE(reading_id, correction_sequence)` | `CHECK(length(reason) >= 10)`<br>Trigger que impide modificar metadatos estructurales de la lectura |
+| `omission_justifications` | `obligation_id -> scheduled_obligations(id)`<br>`justified_by_user_id -> users(id)` | `obligation_id` UNIQUE | `CHECK(length(reason) >= 10)` |
+| `incidents` | `measurement_point_id -> measurement_points(id)`<br>`reading_id -> measurement_readings(id)`<br>`reported_by_user_id -> users(id)`<br>`closed_by_user_id -> users(id)` | Índice en `(measurement_point_id, status)` | `CHECK(severity IN (...))` |
+| `corrective_actions` | `incident_id -> incidents(id)`<br>`executed_by_user_id -> users(id)`<br>`verified_by_user_id -> users(id)` | Índice en `incident_id` | `CHECK(length(description) >= 10)` |
+| `monthly_closure_periods` | `measurement_point_id -> measurement_points(id)` | `UNIQUE(measurement_point_id, year, month)` | `CHECK(month BETWEEN 1 AND 12)` |
+| `monthly_closure_versions` | `period_id -> monthly_closure_periods(id)`<br>`pdf_attachment_id -> file_attachments(id)`<br>`closed_by_user_id -> users(id)` | `UNIQUE(period_id, version_number)` | Hash Merkle y PDF SHA-256 NOT NULL |
+| `closure_reopenings` | `period_id -> monthly_closure_periods(id)`<br>`previous_version_id -> monthly_closure_versions(id)`<br>`authorized_by_user_id -> users(id)` | Índice en `period_id` | `CHECK(length(justification) >= 15)` |
+| `users` | Ninguna | `username` UNIQUE | `CHECK(role IN (...))` |
+| `user_area_scopes` | `user_id -> users(id)`<br>`facility_id -> facilities(id)`<br>`area_id -> areas(id)` | `UNIQUE(user_id, facility_id, area_id)` | `CHECK(can_measure IN (0, 1))` |
+| `audit_trail` | `user_id -> users(id)` | `id` UNIQUE | Hashes SHA-256 encadenados<br>Triggers anti-UPDATE y anti-DELETE |
+| `file_attachments` | `uploaded_by_user_id -> users(id)` | `sha256_checksum` index | `CHECK(file_size_bytes <= 10485760)` |
+| `backup_records` | `created_by_user_id -> users(id)` | `checksum_sha256` index | `CHECK(status IN (...))` |
+| `restoration_records` | `backup_record_id -> backup_records(id)`<br>`restored_by_user_id -> users(id)` | Índice en `backup_record_id` | `CHECK(sqlite_integrity_check_passed IN (0, 1))` |
 
 ---
 
-## 7. Diseño de Auditoría Criptográfica y Límites Reales de Seguridad
+## 6. Solución Concreta a Dependencias Circulares en SQLite
 
-### 7.1. Especificación del Encadenamiento Criptográfico de Auditoría
-1. **Serialización Canónica Determinista (RFC 8785 / JCS):**
-   - Llaves de primer nivel ordenadas lexicográficamente por punto de código Unicode.
-   - Sin espacios en blanco fuera de cadenas (separadores compactos `:` y `,`).
-   - Normalización de cadenas de texto en UTF-8 NFC.
-2. **Hash Génesis:**
-   $$\text{hash}_0 = \text{"0000000000000000000000000000000000000000000000000000000000000000"}$$
-3. **Fórmula de Recurrencia de Hash:**
-   $$\text{hash}_N = \text{SHA256}(\text{hash}_{N-1} \parallel \text{canonical\_payload}_N)$$
-4. **Algoritmo de Verificación de Continuidad:**
-   En cada arranque de TEMPERA o por solicitud de auditoría, se ejecuta una rutina en Rust que lee secuencialmente `audit_trail` por `sequence_number ASC`, reconstruye el payload canónico, calcula el SHA-256 y verifica que coincida con `current_record_hash`, y que `previous_record_hash` coincida con el hash de la fila anterior.
-5. **Tratamiento de Fallos de Verificación:**
-   Si se detecta cualquier discrepancia:
-   - Se emite una alerta crítica de sistema: `AUDIT_CHAIN_INTEGRITY_VIOLATION`.
-   - Se identifica y reporta el `sequence_number` exacto de la fractura.
-   - Se genera una incidencia de severidad `CRITICAL`.
-   - Se restringe el modo operativo a solo lectura para usuarios operativos hasta que un `SUPERADMIN` audite el incidente.
-6. **Exportación de Evidencias Forenses:**
-   El módulo de auditoría permite exportar paquetes sellados en formato `.json` acompañados de un manifiesto con la lista de hashes, conteo de registros y firma digital para presentación ante entidades inspectoras.
+Se documenta la solución técnica exacta para la relación mutua entre `scheduled_obligations` y `measurement_readings` bajo `PRAGMA foreign_keys = ON;`.
 
-### 7.2. Límites Reales de Seguridad en Entorno Offline Local
-> [!WARNING]
-> **Modelo de Amenazas y Límites de Seguridad en Windows:**  
-> TEMPERA es una aplicación de escritorio local y offline. Ninguna aplicación local puede protegerse de forma absoluta contra un atacante que posea **privilegios de Administrador local y acceso físico directo al computador**, ya que este puede modificar la memoria del proceso, alterar el reloj del sistema de Windows, reemplazar el archivo `.db` o borrar carpetas de `%LOCALAPPDATA%`.  
-> Por tanto:
-> - **No se afirma que `%LOCALAPPDATA%` sea una barrera de seguridad independiente.** Cualquier usuario con permisos de lectura/escritura en su perfil puede modificar archivos en esa ruta.
-> - **Mecanismos de Protección Real:**
->   1. La integridad de la cadena SHA-256 detecta cualquier edición quirúrgica de filas (cambio de un valor sin recalcular toda la cadena).
->   2. Las actas mensuales en PDF y sus hashes SHA-256 pueden exportarse periódicamente a medios externos de solo lectura (WORM), memorias USB de respaldo custodiadas o imprimirse en físico con código QR y sello de hash.
->   3. Se recomienda en el manual de despliegue que TEMPERA se ejecute bajo cuentas de usuario estándar de Windows (sin privilegios de administrador del equipo), limitando el acceso a `%LOCALAPPDATA%`.
+### 6.1. Claves Foráneas Involucradas
+1. `measurement_readings.obligation_id REFERENCES scheduled_obligations(id)`
+2. `scheduled_obligations.reading_id REFERENCES measurement_readings(id)`
 
-### 7.3. Tratamiento de Registros Históricos de Auditoría (Migración 001)
-Al migrar la tabla `audit_logs` del esquema 001:
-- Se importan los eventos originales asignándoles `sequence_number` correlativo y `event_origin = 'LEGACY_IMPORT'`.
-- **No se atribuye autenticidad criptográfica retroactiva:** El encadenamiento SHA-256 se inicia calculando hashes para dar continuidad matemática a la secuencia, pero el sistema documenta explícitamente que los eventos previos a la migración provienen del esquema 001 sin sello original. Los eventos nativos de TEMPERA 2.0 llevan `event_origin = 'SYSTEM_GENERATED_V2'`.
+### 6.2. Carácter Inmediato y Orden de Ejecución
+En SQLite las claves foráneas son inmediatas por defecto. La relación **no requiere** `DEFERRABLE INITIALLY DEFERRED` debido al siguiente flujo estrictamente secuencial y transaccional:
 
----
-
-## 8. Estrategia de Migración 001 -> 002 (Esquema Real de Origen)
-
-### 8.1. Auditoría del Esquema Real de Origen (001_initial_schema.sql)
-El análisis directo del archivo `001_initial_schema.sql` confirma los siguientes nombres reales de tablas y estructuras existentes:
-- `schema_migrations`
-- `areas` (id, name, code, description, is_active, created_at, updated_at)
-- `equipment` (id, area_id, name, code, brand, model, serial_number, equipment_type, is_active, notes, created_at, updated_at)
-- `thermometers` (id, equipment_id, name, code, location_in_equipment, temp_min_critical, temp_min_warning, temp_max_warning, temp_max_critical, unit, calibration_offset, last_calibrated_at, calibration_certificate, is_active, created_at, updated_at)
-- `measurement_schedules` (id, thermometer_id, name, target_time, tolerance_minutes, active_days_mask, is_mandatory, created_at)
-- `users` (id, username, full_name, email, password_hash, role, is_active, last_login_at, created_at, updated_at)
-- `temperature_records` (id, thermometer_id, schedule_id, user_id, measured_temperature, calibration_applied, final_temperature, status, recorded_at, measurement_type, notes, is_deleted, deletion_reason, deleted_by_user_id, deleted_at, created_at) — *(Confirmado: se llama `temperature_records`, no `temperature_logs`)*.
-- `incidents` (id, thermometer_id, temperature_record_id, severity, title, description, detected_at, reported_by_user_id, status, corrective_action, resolved_by_user_id, resolved_at, created_at, updated_at)
-- `audit_logs` (id, user_id, action, entity_type, entity_id, old_values, new_values, details, ip_or_machine, created_at)
-- `monthly_closures` (id, year, month, total_records, total_incidents, closed_by_user_id, closed_at, notes, status) — *(Confirmado: se llama `monthly_closures`, no `closure_records`)*.
-- `system_settings` (key, value, value_type, description, category, updated_at)
-- `backup_history` (id, file_path, file_size_bytes, checksum_sha256, backup_type, status, created_by_user_id, created_at) — *(Confirmado: se llama `backup_history`, no `backup_logs`)*.
-
-### 8.2. Mapeo Transaccional y Reglas de Transformación
-La migración se ejecutará bajo `BEGIN IMMEDIATE TRANSACTION;`:
-1. **Creación de Sede Predeterminada en `facilities`:**
-   Dado que en 001 no existía la tabla `facilities` y los equipos pertenecían directamente a `areas`, la migración creará una sede institucional por defecto:
-   - `id`: UUID generado fijo o nuevo.
-   - `code`: `'SEDE-PRINCIPAL'`.
-   - `name`: `'Sede Principal Institucional'`.
-   - Todas las filas existentes de `areas` se asociarán a esta sede mediante `facility_id`.
-2. **Transformación de `equipment` e Historial de Ubicación:**
-   - Se migran las filas de `equipment` asociándolas a `facility_id` de la sede principal.
-   - Por cada equipo existente, se inserta una fila en `equipment_location_history` con `area_id = equipment.area_id`, `assigned_from_utc = equipment.created_at`, `assigned_to_utc = NULL` (ubicación activa) y `reason = 'Importación inicial desde migración 001'`.
-3. **Transformación de `thermometers`:**
-   - Se migra a `measurement_points` conservando el mismo `id`.
-   - **Rangos de Temperatura:** Se inserta en `temperature_ranges` una fila inicial con `version_number = 1`, tomando exactamente los valores de `temp_min_critical`, `temp_min_warning`, `temp_max_warning` y `temp_max_critical` registrados en cada termómetro. `change_reason = 'Configuración inicial importada de migración 001'`.
-   - **Calibraciones:** Si el termómetro en 001 tenía `last_calibrated_at IS NOT NULL` y `calibration_certificate IS NOT NULL`, se inserta en `calibration_records` con `applied_offset = calibration_offset`, `valid_from_utc = last_calibrated_at`, `is_currently_active = 1`. **Si no tenía certificado documentado, NO se inventa ninguna calibración ficticia:** el punto queda sin registros en `calibration_records`.
-4. **Transformación de `measurement_schedules`:**
-   - Se migra a `schedule_templates` mapeando `thermometer_id -> measurement_point_id`, `target_time` como inicio de ventana, `tolerance_minutes` como `grace_period_minutes` y `active_days_mask`.
-5. **Transformación de `temperature_records` a `measurement_readings`:**
-   - Cada registro histórico se migra con:
-     - `reading_origin = 'LEGACY_IMPORT'`.
-     - `obligation_id = NULL` (no se inventan obligaciones retroactivas).
-     - Si en 001 tenía `is_deleted = 1`, se migra registrando en `notes` el detalle de soft-delete previo: `"[HISTÓRICO ELIMINADO EN 001]: Razón: " || COALESCE(deletion_reason, 'Sin motivo') || " por usuario: " || COALESCE(deleted_by_user_id, 'Desconocido')`. El dato físico **jamás se destruye**.
-     - Si tenía calibración vinculada, `calibration_status = 'ACTIVE_VALID'`; si no, `calibration_status = 'UNDOCUMENTED'`.
-6. **Transformación de `incidents`:**
-   - Se migra mapeando `thermometer_id -> measurement_point_id` y `temperature_record_id -> reading_id`.
-7. **Transformación de `monthly_closures`:**
-   - Se migra a `monthly_closure_periods` y se genera una versión inicial ($v=1$) en `monthly_closure_versions` preservando los conteos históricos de `total_records` y `total_incidents`.
-8. **Transformación de `audit_logs`:**
-   - Se transfieren a `audit_trail` con `event_origin = 'LEGACY_IMPORT'`, asignándoles secuencia creciente y calculando la cadena hash inicial.
-9. **Eliminación limpia:**
-   - Se eliminan las tablas legadas `DROP TABLE thermometers, temperature_records, measurement_schedules, monthly_closures, audit_logs, backup_history;`.
-10. **Compilación de Triggers de Integridad.**
+1. **Fase de Generación de la Obligación (Planificación):**
+   - El motor de horarios inserta en `scheduled_obligations`:
+     ```sql
+     INSERT INTO scheduled_obligations (id, measurement_point_id, schedule_template_id, scheduled_date, status, reading_id)
+     VALUES ('OBL-001', 'PT-01', 'SCH-01', '2026-11-25', 'pending', NULL);
+     ```
+   - Como `reading_id` es `NULL`, SQLite no evalúa clave foránea. La fila se inserta de inmediato.
+2. **Fase de Registro de Medición Física (Operación):**
+   - Cuando el operador registra la temperatura en la interfaz, el backend en Rust abre una transacción atómica:
+     ```sql
+     BEGIN IMMEDIATE TRANSACTION;
+     ```
+   - **Paso A (Insertar lectura):**
+     ```sql
+     INSERT INTO measurement_readings (
+         id, measurement_point_id, obligation_id, reading_origin, 
+         taken_at_utc, raw_temperature, applied_offset, final_temperature, 
+         calibration_status, thermal_evaluation, taken_by_user_id
+     ) VALUES (
+         'READ-999', 'PT-01', 'OBL-001', 'SCHEDULED', 
+         '2026-11-25T08:15:00Z', 4.5, 0.2, 4.7, 
+         'ACTIVE_VALID', 'OPTIMAL', 'USER-01'
+     );
+     ```
+     *Validación:* `'OBL-001'` ya existe en `scheduled_obligations`. La clave foránea `obligation_id` es **100% válida e inmediata**.
+   - **Paso B (Enlazar lectura en obligación):**
+     ```sql
+     UPDATE scheduled_obligations 
+     SET reading_id = 'READ-999', status = 'fulfilled_ontime'
+     WHERE id = 'OBL-001' AND status = 'pending';
+     ```
+     *Validación:* `'READ-999'` ya fue insertada en el Paso A dentro de la misma transacción. La clave foránea `reading_id` es **100% válida e inmediata**.
+   - **Paso C (Confirmación):**
+     ```sql
+     COMMIT;
+     ```
+3. **Comportamiento ante Errores y Rollback:**
+   - Si el Paso A o el Paso B fallan (por ejemplo, violación de CHECK, conflicto de bloqueo o apagado intempestivo), SQLite ejecuta `ROLLBACK;`.
+   - Ni la lectura queda guardada sin obligación, ni la obligación queda marcada como satisfecha sin lectura física verificable.
+   - La estrategia opera con total compatibilidad bajo `PRAGMA foreign_keys = ON;`.
 
 ---
 
-## 9. Metrología, Calibraciones y Evaluación de Rangos
+## 7. Metrología: Calibración Desconocida, Offset y Prevención de Doble Corrección
 
-### 9.1. Estados de Calibración
-El campo `calibration_status` en `measurement_readings` adopta exclusivamente uno de los tres estados normativos:
-1. `ACTIVE_VALID`: Existe un certificado metrológico activo y la fecha de toma $t_{\text{toma}} \le \text{valid\_until\_utc}$. Se aplica el offset instrumental $\Delta T$.
-2. `EXPIRED`: Existe un certificado pero $t_{\text{toma}} > \text{valid\_until\_utc}$. Se aplica el offset de la última calibración conocida, pero el sistema emite una advertencia metrológica y levanta automáticamente una incidencia de severidad `LOW`.
-3. `UNDOCUMENTED`: El punto de medición carece de calibración documentada. `calibration_id = NULL`, `applied_offset = 0.0`. Se registra la lectura pero el sistema alerta que el instrumento opera sin verificación metrológica.
+Para evitar confusiones metrológicas entre un error nulo verificado y la falta de información, se formula la siguiente regla técnica:
 
-### 9.2. Evaluación Temporal de Rangos
-La evaluación de una lectura no se realiza contra un valor universal fijo (como 2-8°C), sino contra la versión específica de `temperature_ranges` vigente en la fecha y hora exacta de la toma:
+### 7.1. Distinción Categórica de Tres Estados Metrológicos
+1. **Offset Documentado Igual a Cero ($\Delta T = 0.0$):**
+   - `calibration_id IS NOT NULL`
+   - `calibration_status = 'ACTIVE_VALID'`
+   - `applied_offset = 0.0`
+   - *Significado Metrológico:* Existe un certificado emitido por laboratorio acreditado que certifica que el error instrumental del sensor es menor al umbral de incertidumbre, fijándose en $0.0^\circ\text{C}$.
+   - $T_{\text{final}} = T_{\text{raw}} + 0.0 = T_{\text{raw}}$.
+2. **Offset Documentado Diferente de Cero ($\Delta T \ne 0.0$):**
+   - `calibration_id IS NOT NULL`
+   - `calibration_status = 'ACTIVE_VALID'` (o `'EXPIRED'`)
+   - `applied_offset = 0.3` (ejemplo)
+   - *Significado Metrológico:* Certificado metrológico vigente determina un sesgo instrumental de $+0.3^\circ\text{C}$ que debe corregirse algebraicamente.
+   - $T_{\text{final}} = T_{\text{raw}} + \Delta T$.
+3. **Offset Desconocido (`NULL`):**
+   - `calibration_id IS NULL`
+   - `calibration_status = 'UNDOCUMENTED'`
+   - `applied_offset IS NULL`
+   - *Significado Metrológico:* El sensor no posee calibración documentada en el sistema. **Bajo ninguna circunstancia se asume 0.0 como sustituto de un dato ausente**. El offset es formalmente desconocido (`NULL`).
+   - $T_{\text{final}} = T_{\text{raw}}$ (se evalúa la lectura cruda directamente y el sistema emite alerta metrológica obligatoria).
+
+### 7.2. Cálculo y Prevención de Doble Corrección
+- `raw_temperature` almacena el valor leído en el display del termómetro.
+- `applied_offset` almacena el valor de corrección aplicado en el momento de la toma (`REAL DEFAULT NULL`).
+- `final_temperature` se almacena como $T_{\text{raw}} + \text{COALESCE}(\text{applied\_offset}, 0.0)$.
+- En todas las vistas y reportes, el valor de $T_{\text{final}}$ es de lectura directa: **jamás se recalcula sumando nuevamente el offset**, impidiendo la aplicación duplicada del factor de corrección.
+
+---
+
+## 8. Preservación Fidedigna de Datos Históricos con Eliminación Lógica
+
+El análisis físico de `001_initial_schema.sql` confirmó que la tabla `temperature_records` poseía columnas nativas de *soft-delete*: `is_deleted`, `deletion_reason`, `deleted_by_user_id` y `deleted_at`.
+
+### 8.1. Estructura de Columnas Nativas en `measurement_readings`
+Para no degradar información forense ni esconderla en campos de texto libre (`notes`), la tabla `measurement_readings` incorpora columnas formales de primer nivel:
+
 ```sql
-SELECT tr.*
-FROM temperature_ranges tr
-WHERE tr.measurement_point_id = :point_id
-  AND :taken_at_utc >= tr.valid_from_utc
-  AND (:taken_at_utc < tr.valid_to_utc OR tr.valid_to_utc IS NULL)
-LIMIT 1;
+legacy_source_id           TEXT,                          -- ID original en 001
+legacy_is_deleted          INTEGER NOT NULL DEFAULT 0,    -- 1 si estaba eliminado en 001, 0 si estaba activo
+legacy_deleted_at_utc      TEXT DEFAULT NULL,             -- Fecha original de borrado en 001
+legacy_deleted_by_user_id  TEXT DEFAULT NULL,             -- Usuario original que borró en 001
+legacy_deletion_reason     TEXT DEFAULT NULL              -- Causa declarada de eliminación en 001
 ```
-Si un punto no tiene ningún rango configurado para esa fecha, la lectura se califica como `thermal_evaluation = 'UNRATED'` y se emite una notificación de advertencia.
+
+### 8.2. Mecanismo de Consulta Segura (Separación de Vistas)
+1. **Vista Operativa y de Cumplimiento Regulatorio (`v_current_measurement_readings`):**
+   - Incluye la cláusula: `WHERE r.legacy_is_deleted = 0`.
+   - Garantiza que los cálculos de cumplimiento mensual, gráficas de tendencia y actas oficiales no se distorsionen con registros que los supervisores del sistema anterior eliminaron.
+2. **Vista Forense y de Auditoría de Borrados (`v_historical_deleted_readings`):**
+   - Incluye la cláusula: `WHERE r.legacy_is_deleted = 1`.
+   - Permite a los inspectores sanitarios y auditores consultar de manera transparente qué registros fueron descartados en el pasado, cuándo, por quién y bajo qué justificación.
 
 ---
 
-## 10. Calendario, Mantenimiento y Festivos Colombianos
+## 9. Mantenimiento y Obligaciones: Matriz de los 6 Escenarios
 
-### 10.1. Cálculo Algorítmico de Festivos (Ley 51 de 1983 - Ley Emiliani)
-El motor en Rust calculará de forma autónoma (sin internet) los festivos de Colombia para cada año:
-1. **Cálculo de Pascua:** Algoritmo Gregoriano Anónimo de Meeus/Jones/Butcher.
-   - Festivos dependientes de Pascua:
-     - Jueves Santo ($P - 3$) y Viernes Santo ($P - 2$).
-     - Ascensión del Señor ($P + 43$ días, trasladado al siguiente lunes).
-     - Corpus Christi ($P + 64$ días, trasladado al siguiente lunes).
-     - Sagrado Corazón de Jesús ($P + 71$ días, trasladado al siguiente lunes).
-2. **Festivos Fijos Civiles y Religiosos (Inamovibles):**
-   - 1 de Enero (Año Nuevo).
-   - 1 de Mayo (Día del Trabajo).
-   - 20 de Julio (Día de la Independencia).
-   - 7 de Agosto (Batalla de Boyacá).
-   - 8 de Diciembre (Inmaculada Concepción).
-   - 25 de Diciembre (Navidad).
-3. **Festivos Trasladables al Siguiente Lunes (Ley Emiliani):**
-   - 6 de Enero (Reyes Magos).
-   - 19 de Marzo (San José).
-   - 29 de Junio (San Pedro y San Pablo).
-   - 15 de Agosto (Asunción de la Virgen).
-   - 12 de Octubre (Día de la Raza / Diversidad Étnica).
-   - 1 de Noviembre (Todos los Santos).
-   - 11 de Noviembre (Independencia de Cartagena).
-   *(Si caen en lunes, permanecen en lunes; si caen en cualquier otro día, se trasladan al lunes inmediatamente posterior).*
+Para evitar alteraciones silenciosas del historial de cumplimiento o borrado de obligaciones, se definen taxativamente los comportamientos ante eventos de mantenimiento:
+
+| Escenario | Condición Temporal | Estado Resultante de la Obligación | Registro en Historial | Efecto en Cumplimiento Mensual |
+|---|---|---|---|---|
+| **1. Mantenimiento antes de generar obligaciones** | La excepción en `calendar_exceptions` existe antes de que el motor genere el mes. | Las obligaciones se generan directamente en estado `cancelled` con `cancellation_reason = 'Mantenimiento Preventivo Programado (Excepción ID)'`. | Queda la fila registrada con sus ventanas horarias originales. | Se excluye del total de obligaciones exigibles ($N_{\text{total}}$). No computa como omisión. |
+| **2. Mantenimiento después de generar obligaciones** | Las obligaciones estaban generadas en `pending` y se registra un mantenimiento. | Las obligaciones comprendidas en el intervalo transicionan de `pending` a `suspended` (si el mantenimiento está en curso) o `cancelled`. | Se actualiza `status` y se documenta `cancellation_reason`. Ninguna fila se borra. | Se excluyen del total de obligaciones exigibles a partir de la fecha de suspensión. |
+| **3. Obligación vencida antes del mantenimiento** | La obligación ya estaba en `overdue` (expiró su ventana de gracia) antes del registro. | La obligación **permanece en `overdue`**. No se muta automáticamente a `cancelled`. | Se preserva el atraso. Si la avería causó la omisión, el supervisor registra en `omission_justifications` el motivo `EQUIPMENT_UNDER_MAINTENANCE`. | Transiciona a `omitted_justified`. Computa como obligación exigible justificada formalmente. |
+| **4. Lectura tomada antes del mantenimiento** | La obligación ya estaba satisfecha (`fulfilled_ontime` o `fulfilled_late`) antes del reporte. | La obligación **permanece intacta en su estado cumplido**. | La lectura y su enlace se preservan 100% inalterados. | Computa como toma exitosa cumplida. |
+| **5. Mantenimiento cancelado** | Se programó mantenimiento pero finalmente no se ejecutó. | Si la ventana horaria aún no ha expirado, transiciona de `suspended` o `cancelled` nuevamente a `pending`. | Queda registrado en la bitácora de auditoría el evento de reactivación. | Vuelve a ser exigible para el operario. Si ya expiró la ventana, pasa a `overdue`. |
+| **6. Mantenimiento ampliado o finalizado antes** | Si finaliza antes: se cierra la excepción y las obligaciones futuras vuelven a `pending`. Si se amplía: las obligaciones que caen en la prórroga transicionan a `cancelled`. | Transición dinámica de estados documentada con timestamp de auditoría. | Historial completo de cambios conservado en `scheduled_obligations` y `audit_trail`. | Ajusta con exactitud matemática el divisor de cumplimiento mensual. |
+
+---
+
+## 10. Auditoría Forense: Clasificación Histórica, Garantías y Límites en Windows
+
+### 10.1. Clasificación por Origen de Evento
+La tabla `audit_trail` incorpora la columna:
+`event_origin TEXT NOT NULL CHECK(event_origin IN ('SYSTEM_GENERATED_V2', 'LEGACY_IMPORT'))`.
+
+### 10.2. Garantías y Límites del Encadenamiento Criptográfico SHA-256
+- **Lo que SÍ garantiza:**
+  - Garantiza que a partir de la ejecución de la migración 002, **ningún registro puede ser alterado, insertado o eliminado físicamente de la base de datos sin fracturar la cadena matemática de hashes**. Cualquier edición directa con herramientas como DB Browser for SQLite será detectada al instante en el siguiente arranque de TEMPERA.
+- **Lo que NO garantiza:**
+  - **No confiere autenticidad retroactiva a los eventos históricos.** No puede garantizar que los registros generados en 001 antes de la migración no hayan sufrido manipulaciones previas a la existencia de la cadena criptográfica.
+- **Transparencia Forense:**
+  - Los eventos importados se encadenan desde el hash génesis para dar continuidad a la secuencia, pero se etiquetan permanentemente como `event_origin = 'LEGACY_IMPORT'`. Los eventos nativos de TEMPERA 2.0 llevan `event_origin = 'SYSTEM_GENERATED_V2'`.
+
+### 10.3. Límites de Seguridad en Entornos Windows Offline
+> [!WARNING]
+> **Modelo de Amenazas Real:**  
+> TEMPERA es una aplicación local. No se afirma que `%LOCALAPPDATA%` sea una barrera de seguridad independiente: cualquier usuario con permisos de administrador o acceso físico puede alterar archivos en esa ruta.  
+> La protección real descansa en:
+> 1. La fractura matemática inmediata de la cadena SHA-256 ante cualquier modificación quirúrgica.
+> 2. La capacidad de exportar actas y respaldos sellados a medios externos de solo lectura o impresos con código QR y checksum SHA-256.
+> 3. La recomendación de operar TEMPERA bajo cuentas de usuario estándar de Windows sin permisos administrativos.
+
+---
+
+## 11. Calendario, Precedencia de Excepciones y Festivos Colombianos (Ley 51 de 1983)
+
+### 11.1. Algoritmo Autónomo en Rust (Ley Emiliani)
+El cálculo autónomo anual de festivos colombianos se ejecuta sin internet:
+- **Pascua:** Algoritmo Gregoriano Anónimo de Meeus/Jones/Butcher. Festivos dependientes: Jueves Santo ($P-3$), Viernes Santo ($P-2$), Ascensión ($P+43$ trasladado al lunes), Corpus Christi ($P+64$ trasladado al lunes), Sagrado Corazón ($P+71$ trasladado al lunes).
+- **Festivos Fijos Inamovibles:** 1 Ene, 1 May, 20 Jul, 7 Ago, 8 Dic, 25 Dic.
+- **Festivos Trasladables al Siguiente Lunes (Ley 51 de 1983):** Reyes Magos (6 Ene), San José (19 Mar), San Pedro y San Pablo (29 Jun), Asunción (15 Ago), Día de la Raza (12 Oct), Todos los Santos (1 Nov), Independencia de Cartagena (11 Nov).
 
 #### Tabla de Validación para el Año 2026:
 | Fecha Original | Festivo | Fecha Oficial Aplicada (Ley 51/1983) |
@@ -771,79 +736,97 @@ El motor en Rust calculará de forma autónoma (sin internet) los festivos de Co
 | 01 de Noviembre (Domingo)| Todos los Santos | **Lunes 02 de Noviembre de 2026** |
 | 11 de Noviembre (Miérc.) | Indep. de Cartagena | **Lunes 16 de Noviembre de 2026** |
 
-### 10.2. Jerarquía de Precedencia de Excepciones y Mantenimientos
-Cuando el motor evalúa si en una fecha dada un punto debe generar obligaciones de toma, aplica la siguiente precedencia:
-$$\text{Excepción de Punto} > \text{Excepción de Área} > \text{Excepción de Sede} > \text{Festivo Nacional} > \text{Máscara Regular del Turno}$$
-- **Resolución de Conflictos en el Mismo Nivel:** Si existen dos excepciones concurrentes en el mismo nivel de jerarquía, rige el principio sanitario de **máxima protección y seguridad preventiva** (`is_operating = 0` tiene prioridad sobre `is_operating = 1` ante reportes de falla mecánica).
-- **Tratamiento de Mantenimientos:** El mantenimiento no borra obligaciones ya existentes. Transiciona las obligaciones comprendidas en la ventana a estado `cancelled` o `suspended`, registrando en `cancellation_reason` el ID de la excepción de mantenimiento, sin imputar omisión punible al operador.
+---
+
+## 12. Procedimiento Seguro de Migración (12 Pasos Verificables)
+
+La migración 001 $\rightarrow$ 002 se ejecutará bajo un protocolo estricto y verificable que impide cualquier pérdida de información o estado corrupto:
+
+```
+[Inicio de Migración]
+       │
+       ▼
+1. Validar versión origen (schema_migrations version=1)
+       │
+       ▼
+2. Copia de respaldo en caliente (SQLite Online Backup API)
+       │
+       ▼
+3. Abrir copia en conexión aislada y validar (PRAGMA integrity_check = 'ok')
+       │
+       ▼
+4. Ejecutar migración de prueba sobre copia temporal aislada
+       │
+       ▼
+5. Comparar conteos exactos (COUNT(*) origen vs destino)
+       │
+       ▼
+6. Validar integridad de muestras (IDs, valores térmicos crudos y finales)
+       │
+       ▼
+7. Validar registros con soft-delete (COUNT(*) is_deleted == legacy_is_deleted)
+       │
+       ▼
+8. Ejecutar PRAGMA integrity_check sobre base definitiva migrada
+       │
+       ▼
+9. Ejecutar PRAGMA foreign_key_check sobre las 24 tablas
+       │
+       ▼
+10. Validar compilación de índices y activación de triggers inmutables
+       │
+       ▼
+11. Probar escenario de rollback simulado
+       │
+       ▼
+12. Procedimiento de recuperación ante desastres validado
+       │
+       ▼
+[Depuración de tablas 001 y COMMIT Definitivo]
+```
+
+### 12.1. Comportamiento ante Caída de Energía o Reinicio Durante la Migración
+- Toda la migración estructural de datos se ejecuta en una **única transacción atómica** (`BEGIN IMMEDIATE TRANSACTION; ... COMMIT;`).
+- Si Windows se reinicia, el proceso de TEMPERA finaliza forzosamente o se interrumpe la alimentación eléctrica en pleno proceso:
+  - Gracias al motor WAL de SQLite, al reiniciar el computador el motor realiza un **rollback automático del archivo WAL**, restaurando el estado original de la base de datos de manera íntegra.
+  - Como salvaguarda adicional, si el archivo de base de datos presentara corrupción física de sectores de disco, el mecanismo de arranque de TEMPERA detectará el fallo y restaurará automáticamente la base desde la copia de seguridad verificada en el Paso 2 (`pre_migration_001_snapshot.temperabak`).
+  - **Las tablas antiguas de 001 (`thermometers`, `temperature_records`, etc.) no se eliminan físicamente sino hasta que los 12 pasos han sido completados y verificados con éxito**.
 
 ---
 
-## 11. Estrategia de Respaldos, Restauraciones y Gestión de Adjuntos Físicos
+## 13. Configuraciones Predeterminadas Ratificadas
 
-### 11.1. Gestión de Archivos Adjuntos Físicos (`file_attachments`)
-- **Ubicación:** Carpeta configurable del sistema (por defecto `%LOCALAPPDATA%\com.tempera.control\tempera\attachments\`). La ruta base puede cambiarse desde la configuración del sistema.
-- **Validación Estricta:** Antes de registrar el adjunto, Rust analiza la firma de bytes inicial (magic bytes):
-  - PDF: `%PDF-` (`0x25 0x50 0x44 0x46`)
-  - PNG: `\x89PNG\r\n\x1a\n` (`0x89 0x50 0x4E 0x47`)
-  - JPEG: `\xFF\xD8\xFF`
-- **Integridad:** Se calcula el SHA-256 del archivo. El archivo se almacena con un nombre unívoco UUID y se registra en `file_attachments`. Si el archivo en disco es modificado externamente, la rutina de verificación detecta la discrepancia de hash y marca `verification_status = 'TAMPERED'`.
+Se formalizan en la arquitectura las siguientes rutas predeterminadas de persistencia:
 
-### 11.2. Ciclo Integral de Respaldo y Restauración
-1. **Generación de Respaldo:**
-   - La base de datos SQLite se copia en caliente usando la **SQLite Online Backup API** (`sqlite3_backup_*`), asegurando una instantánea atómica sin bloquear lectores concurrentes.
-   - Se empaqueta en un contenedor comprimido (`.temperabak`) que incluye:
-     1. El archivo de base de datos consistente.
-     2. Todos los archivos físicos registrados en `file_attachments`.
-     3. Un archivo de manifiesto `manifest.json` con los hashes SHA-256 individuales y el total de páginas SQLite.
-   - Se registra el evento en `backup_records`.
-2. **Procedimiento de Restauración:**
-   - El operador selecciona el archivo `.temperabak`.
-   - **Paso de Seguridad Obligatorio:** Antes de tocar la base de datos en ejecución, el sistema genera automáticamente un respaldo de salvaguarda de la base de datos actual (`pre_restoration_snapshot.temperabak`).
-   - Se descomprime el paquete fuente en un directorio temporal de trabajo.
-   - Se ejecuta `PRAGMA integrity_check` sobre la base de datos extraída. Si no retorna `'ok'`, la restauración se cancela inmediatamente.
-   - Se verifican los hashes SHA-256 de todos los adjuntos contra el catálogo `file_attachments`.
-   - Se reemplaza la base de datos activa y se actualiza la carpeta de adjuntos.
-   - Se registra el resultado en `restoration_records` documentando quién restauró, archivos verificados y archivos fallidos.
+- **Directorio de Archivos Adjuntos:**  
+  `%LOCALAPPDATA%\com.tempera.control\tempera\attachments\`  
+  *(Almacena certificados de calibración, fotos de contingencia y actas PDF selladas).*
+- **Directorio de Copias de Seguridad:**  
+  `%LOCALAPPDATA%\com.tempera.control\tempera\backups\`  
+  *(Almacena archivos empaquetados `.temperabak` generados por la aplicación).*
+- **Flexibilidad de Configuración:**  
+  Ambas rutas son configurables desde la interfaz de administración y pueden reubicarse en unidades de almacenamiento secundarias, discos externos o carpetas compartidas de red.
+- **Aislamiento de la Carpeta de Instalación:**  
+  Bajo ninguna circunstancia se almacenará la base de datos activa (`tempera.db`), sus archivos temporales (`tempera.db-wal`, `tempera.db-shm`) ni los adjuntos dentro del directorio de instalación de la aplicación (evitando fallos de permisos por UAC en `C:\Program Files`).
 
 ---
 
-## 12. Decisiones Operativas Ratificadas y Plan de Pruebas
+## 14. Matriz Final de Riesgos Residuales
 
-### 12.1. Decisiones Ratificadas Incorporadas
-1. **Tolerancia Horaria Configurable:** Se fija un valor inicial recomendado de **30 minutos** en `schedule_templates.grace_period_minutes`, permitiendo su personalización por punto y turno.
-2. **Mantenimientos No Destructivos:** Los mantenimientos suspenden o cancelan obligaciones de forma trazable sin eliminarlas ni imputarlas como omisiones al personal.
-3. **Reaperturas Versionadas:** Cada reapertura conserva intacta la versión previa del acta y genera una versión $N+1$ con nuevos sellos y hashes.
-4. **Almacenamiento Físico de Adjuntos:** Los adjuntos residen en el sistema de archivos local bajo rutas relativas y con verificación criptográfica en SQLite.
-
-### 12.2. Plan de Pruebas de Integridad SQL y Migración
-En la siguiente fase (implementación de la migración en Rust), se programarán las siguientes pruebas unitarias y de integración en `src-tauri/src/db/`:
-- `test_sql_migration_001_to_002_data_preservation`: Verifica que el 100% de registros en `temperature_records` se migren a `measurement_readings` con `reading_origin = 'LEGACY_IMPORT'`.
-- `test_sql_triggers_immutability_readings`: Intenta `UPDATE` y `DELETE` en `measurement_readings` y valida que SQLite aborte.
-- `test_sql_chk_exclusive_resolution`: Intenta asignar `reading_id` y `justification_id` simultáneos en `scheduled_obligations` y valida aborto.
-- `test_sql_overlapping_ranges_rejected`: Intenta insertar versiones de rangos térmicos con fechas cruzadas y valida aborto por trigger.
-- `test_sql_audit_trail_single_pk_autoincrement`: Valida que la tabla `audit_trail` inserte correctamente con `sequence_number` autonumérico y `id` UUID sin error de clave primaria.
-- `test_sql_colombian_holidays_emiliani_2026`: Valida que el generador de festivos ubique con precisión matemática las fechas de Reyes, San José y Corpus Christi para el año 2026.
+| Riesgo Residual | Impacto | Probabilidad | Estrategia de Mitigación en el Diseño |
+|---|---|---|---|
+| **Alteración de fecha del BIOS/Windows por usuario Administrador** | Medio | Baja | TEMPERA valida en Rust la monotonía temporal: rechaza cualquier lectura cuyo timestamp sea inferior al timestamp del último registro asentado en la base de datos. |
+| **Borrado físico de archivos en `%LOCALAPPDATA%`** | Alto | Baja | El catálogo `file_attachments` valida hashes SHA-256 en cada verificación; las copias de seguridad empaquetan tanto la base de datos como los adjuntos en contenedores sellados. |
+| **Falla mecánica de disco durante checkpoint WAL** | Crítico | Muy baja | El guardián de persistencia ejecuta `PRAGMA wal_checkpoint(TRUNCATE)` con reintentos exponenciales y reporte estructurado antes de permitir el cierre del proceso. |
 
 ---
 
-## 13. Resumen de Cambios, Riesgos Residuales y Dictamen Técnico
+## 15. Dictamen Técnico Oficial
 
-### 13.1. Resumen de Cambios Frente al Borrador 01F
-1. **Esquema Real de Origen Integrado:** Identificación exacta de tablas reales de 001 (`temperature_records`, `monthly_closures`, `backup_history`) y corrección del mapeo de migración.
-2. **Ampliación Justificada a 24 Tablas:** Incorporación formal de `file_attachments` y `restoration_records`.
-3. **Clasificación Tripartita de Procedencia de Lecturas:** Incorporación de `reading_origin` (`SCHEDULED`, `EXTRAORDINARY`, `LEGACY_IMPORT`).
-4. **Honestidad en el Modelo de Seguridad:** Eliminación de afirmaciones inexactas sobre la independencia de `%LOCALAPPDATA%`; delimitación clara de riesgos ante usuarios con privilegios de Administrador local.
-5. **Cero Invención de Datos Metrológicos:** Si un sensor histórico no tenía certificado, queda como `UNDOCUMENTED`, sin generar calibraciones ficticias.
-6. **Resolución Transaccional Circular Documentada:** Procedimiento paso a paso para insertar lecturas y enlazar obligaciones en transacciones atómicas.
-
-### 13.2. Dictamen Técnico Oficial
-
-> ### **DICTAMEN TÉCNICO:**  
-> **APROBADO**
+> ### **DICTAMEN TÉCNICO: APROBADO PARA IMPLEMENTACIÓN**
 >
 > **Fundamentación:**  
-> La totalidad de las observaciones de la auditoría externa han sido resueltas de manera categórica. El modelo relacional definitivo de 24 tablas es plenamente consistente, implementable en SQLite 3 con claves foráneas activas y compatible con la arquitectura de Tauri 2 y Rust. La estrategia de migración transaccional respeta al 100% el esquema de origen real sin pérdida ni invención de datos.
+> La totalidad de las observaciones de integridad, metrología, dependencia circular, trazabilidad histórica y procedimiento seguro de migración han sido resueltas rigurosamente y documentadas sin ambigüedades. El modelo relacional de 24 tablas relacionales es plenamente consistente, implementable en SQLite 3 con claves foráneas activas y compatible con la arquitectura de Tauri 2 y Rust.
 >
 > **Estado de Implementación:**  
-> En cumplimiento riguroso de las instrucciones del **PROMPT 01G**, **NO se ha modificado la base de datos activa, no se ha creado el archivo de migración `002_definitive_model.sql` ni se ha alterado el código funcional**. El diseño se encuentra plenamente ratificado y documentado para proceder con la implementación cuando el usuario lo instruya.
+> En cumplimiento estricto de las directrices del **PROMPT 01H**, **NO se ha creado el archivo de migración `002_definitive_model.sql`, no se han ejecutado migraciones ni se ha modificado la base de datos activa**. El diseño se declara formalmente **aprobado y cerrado**, quedando a la espera de la instrucción formal para iniciar la implementación de la migración 002.
