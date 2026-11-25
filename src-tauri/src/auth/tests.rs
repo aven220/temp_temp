@@ -891,4 +891,495 @@ mod tests {
         assert!(!json_summary.contains("SUPERADMIN"), "El rol no debe exponerse en el resumen de autenticación");
         assert!(!json_summary.contains("usr-admin-001"), "El identificador interno de usuario no debe exponerse");
     }
+
+    fn setup_physical_test_db(db_path: &std::path::Path) -> Connection {
+        let mut setup_conn = Connection::open(db_path).unwrap();
+        setup_conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;").unwrap();
+        let m1_sql = include_str!("../../migrations/001_initial_schema.sql");
+        setup_conn.execute_batch(m1_sql).unwrap();
+        setup_conn.execute("INSERT INTO schema_migrations (version, name, checksum) VALUES (1, '001_initial_schema', 'chk-v1')", []).unwrap();
+
+        setup_conn.execute(
+            "INSERT INTO users (id, username, full_name, email, password_hash, role) VALUES 
+             ('usr-admin-001', 'superadmin', 'Admin Concurrente', 'admin@tempera.local', 'hash_admin', 'superadmin'),
+             ('usr-op-001', 'operador1', 'Carlos Operador', 'carlos@tempera.local', 'hash_op', 'operator')",
+            [],
+        ).unwrap();
+
+        setup_conn.execute("INSERT INTO areas (id, name, code, description) VALUES ('area-01', 'Farmacia', 'AR-01', 'Desc')", []).unwrap();
+        setup_conn.execute("INSERT INTO equipment (id, area_id, name, code, brand, model, equipment_type) VALUES ('eq-01', 'area-01', 'Nevera', 'EQ-01', 'Brand', 'Model', 'refrigerator')", []).unwrap();
+        setup_conn.execute("INSERT INTO thermometers (id, equipment_id, name, code, location_in_equipment, temp_min_critical, temp_min_warning, temp_max_warning, temp_max_critical, unit) VALUES ('th-01', 'eq-01', 'Sonda', 'TH-01', 'top', 2.0, 3.0, 7.0, 8.0, 'C')", []).unwrap();
+
+        migrations::apply_migration_002(&mut setup_conn).unwrap();
+        migrations::apply_migration_003(&mut setup_conn).unwrap();
+        setup_conn
+    }
+
+    // =========================================================================
+    // PRUEBA 25 (Prueba A Obligatoria - Prompt 03B.2B Sección 4):
+    // Bloqueo mientras se calcula una contraseña correcta.
+    // 1. Dejar la cuenta con cuatro intentos fallidos.
+    // 2. Iniciar una autenticación correcta.
+    // 3. Pausar el flujo después de verificar la contraseña y antes de la decisión final.
+    // 4. Ejecutar un quinto intento incorrecto desde otra conexión.
+    // 5. Confirmar que la cuenta queda bloqueada.
+    // 6. Reanudar la autenticación correcta.
+    // 7. Verificar que el resultado es rechazado (AccountLocked).
+    // 8. Verificar que el bloqueo continúa activo y los contadores no se resetearon.
+    // =========================================================================
+    #[test]
+    fn test_25_lockout_during_active_password_computation_rejects_and_preserves_lock() {
+        let temp_dir = std::env::temp_dir();
+        let db_path = temp_dir.join(format!("tempera_test_p25_{}.db", uuid::Uuid::new_v4()));
+
+        // Configuración inicial de la base de datos física
+        {
+            let mut setup_conn = setup_physical_test_db(&db_path);
+            let valid_pw = RawPassword::new("ClaveValidaTest25#2026");
+            service::reset_user_password(&mut setup_conn, "usr-op-001", &valid_pw, false).unwrap();
+
+            // 1. Dejar la cuenta con 4 intentos fallidos
+            setup_conn.execute(
+                "UPDATE users SET failed_login_attempts = 4, locked_until_utc = NULL WHERE username = 'operador1'",
+                [],
+            ).unwrap();
+        }
+
+        // Canales de coordinación determinista
+        let (tx_paused, rx_paused) = std::sync::mpsc::channel();
+        let (tx_resume, rx_resume) = std::sync::mpsc::channel();
+
+        let db_path_thread1 = db_path.clone();
+        let db_path_thread2 = db_path.clone();
+
+        // 2. Iniciar autenticación correcta en Hilo 1 con hook de pausa
+        let handle1 = thread::spawn(move || {
+            let mut conn1 = Connection::open(&db_path_thread1).unwrap();
+            conn1.execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;").unwrap();
+            let valid_pw = RawPassword::new("ClaveValidaTest25#2026");
+
+            // 3. Pausar el flujo después de verificar la contraseña y antes de la decisión final
+            let hook = move || {
+                tx_paused.send(()).unwrap();
+                rx_resume.recv().unwrap();
+            };
+
+            service::verify_user_credentials_with_coordination(
+                &mut conn1,
+                "operador1",
+                &valid_pw,
+                Some(&hook),
+                None,
+            )
+        });
+
+        // 4. Esperar a que Hilo 1 termine de verificar la contraseña y se pause
+        rx_paused.recv().expect("Hilo 1 debe alcanzar el punto de coordinación post-hash");
+
+        // Ejecutar un quinto intento incorrecto desde Hilo 2 con conexión SQLite independiente
+        let handle2 = thread::spawn(move || {
+            let mut conn2 = Connection::open(&db_path_thread2).unwrap();
+            conn2.execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;").unwrap();
+            let wrong_pw = RawPassword::new("ClaveIncorrectaIntento5!");
+            service::verify_user_credentials(&mut conn2, "operador1", &wrong_pw)
+        });
+
+        let res2 = handle2.join().unwrap().unwrap();
+        assert!(matches!(res2, AuthenticationResult::Failure(AuthenticationFailureReason::AccountLocked { .. })),
+            "El 5to intento fallido debe bloquear la cuenta");
+
+        // 5. Confirmar que la cuenta quedó bloqueada en SQLite antes de reanudar Hilo 1
+        {
+            let verify_conn = Connection::open(&db_path).unwrap();
+            let (attempts, locked): (i64, Option<String>) = verify_conn.query_row(
+                "SELECT failed_login_attempts, locked_until_utc FROM users WHERE username = 'operador1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap();
+            assert_eq!(attempts, 5);
+            assert!(locked.is_some(), "La cuenta debe estar bloqueada en disco");
+        }
+
+        // 6. Reanudar Hilo 1 para que ejecute su decisión final atómica
+        tx_resume.send(()).unwrap();
+
+        // 7. Verificar que el resultado de Hilo 1 es RECHAZADO a pesar de tener la clave correcta
+        let res1 = handle1.join().unwrap().unwrap();
+        match res1 {
+            AuthenticationResult::Failure(AuthenticationFailureReason::AccountLocked { locked_until_utc, remaining_minutes }) => {
+                assert!(remaining_minutes > 0, "Debe rechazar con minutos restantes de bloqueo");
+                assert!(!locked_until_utc.is_empty(), "Debe reportar fecha de bloqueo activa");
+            }
+            other => panic!("Esperado rechazo AccountLocked por carrera con bloqueo, pero se obtuvo: {:?}", other),
+        }
+
+        // 8. Verificar que el bloqueo continúa activo y los contadores NO fueron reseteados
+        {
+            let verify_conn = Connection::open(&db_path).unwrap();
+            let (attempts, locked): (i64, Option<String>) = verify_conn.query_row(
+                "SELECT failed_login_attempts, locked_until_utc FROM users WHERE username = 'operador1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap();
+            assert_eq!(attempts, 5, "Los intentos no deben haberse reseteado a 0");
+            assert!(locked.is_some(), "El bloqueo debe seguir activo en la base de datos");
+        }
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
+    // =========================================================================
+    // PRUEBA 26 (Prueba B Obligatoria - Prompt 03B.2B Sección 4):
+    // Varios intentos incorrectos simultáneos con conexiones SQLite independientes.
+    // =========================================================================
+    #[test]
+    fn test_26_ten_concurrent_failed_attempts_with_independent_file_connections() {
+        let temp_dir = std::env::temp_dir();
+        let db_path = temp_dir.join(format!("tempera_test_p26_{}.db", uuid::Uuid::new_v4()));
+
+        {
+            let mut setup_conn = setup_physical_test_db(&db_path);
+            let valid_pw = RawPassword::new("ClaveValidaTest26#2026");
+            service::reset_user_password(&mut setup_conn, "usr-op-001", &valid_pw, false).unwrap();
+        }
+
+        // Lanzar 10 hilos independientes concurrentes
+        let mut handles = Vec::new();
+        for _ in 0..10 {
+            let path_clone = db_path.clone();
+            let handle = thread::spawn(move || {
+                let mut conn = Connection::open(&path_clone).unwrap();
+                conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;").unwrap();
+                let wrong_pw = RawPassword::new("ClaveErroneaP26#999");
+                service::verify_user_credentials(&mut conn, "operador1", &wrong_pw)
+            });
+            handles.push(handle);
+        }
+
+        for h in handles {
+            let res = h.join().expect("Hilo no debe entrar en pánico").expect("Transacción no debe abortar");
+            assert!(matches!(res, AuthenticationResult::Failure(_)));
+        }
+
+        let verify_conn = Connection::open(&db_path).unwrap();
+        let (attempts, locked): (i64, Option<String>) = verify_conn.query_row(
+            "SELECT failed_login_attempts, locked_until_utc FROM users WHERE username = 'operador1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+
+        assert_eq!(attempts, 10, "Deben haberse registrado exactamente 10 intentos sin lost updates");
+        assert!(locked.is_some(), "La cuenta debe quedar bloqueada tras alcanzar el umbral");
+
+        let integrity: String = verify_conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(integrity, "ok", "La base SQLite debe permanecer íntegra");
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
+    // =========================================================================
+    // PRUEBA 27 (Prueba C Obligatoria - Prompt 03B.2B Sección 4):
+    // Autenticación correcta concurrente con intentos incorrectos:
+    // El bloqueo prevalece sobre lecturas iniciales obsoletas.
+    // =========================================================================
+    #[test]
+    fn test_27_concurrent_mixed_logins_lockout_prevales_over_stale_read() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp_dir = std::env::temp_dir();
+        let db_path = temp_dir.join(format!("tempera_test_p27_{}.db", uuid::Uuid::new_v4()));
+
+        {
+            let mut setup_conn = setup_physical_test_db(&db_path);
+            let valid_pw = RawPassword::new("ClaveValidaTest27#2026");
+            service::reset_user_password(&mut setup_conn, "usr-op-001", &valid_pw, false).unwrap();
+
+            // Dejar la cuenta con 4 intentos fallidos previos
+            setup_conn.execute("UPDATE users SET failed_login_attempts = 4 WHERE username = 'operador1'", []).unwrap();
+        }
+
+        // Coordinación para provocar expresamente la condición de carrera:
+        // Los hilos con clave correcta inician primero cuando la cuenta aún NO está bloqueada,
+        // pero se pausan tras computar el hash. En ese instante, el intento incorrecto
+        // bloquea la cuenta alcanzando 5 fallos. Al reanudarse, ningún intento correcto puede
+        // eliminar el bloqueo.
+        let (tx_paused, rx_paused) = std::sync::mpsc::channel();
+        let (tx_resume, rx_resume) = std::sync::mpsc::channel();
+        let rx_resume = Arc::new(Mutex::new(rx_resume));
+        let paused_count = Arc::new(AtomicUsize::new(0));
+
+        let num_correct_threads = 2;
+        let mut correct_handles = Vec::new();
+
+        for _ in 0..num_correct_threads {
+            let path_clone = db_path.clone();
+            let tx_p = tx_paused.clone();
+            let rx_r = Arc::clone(&rx_resume);
+            let p_count = Arc::clone(&paused_count);
+
+            let handle = thread::spawn(move || {
+                let mut conn = Connection::open(&path_clone).unwrap();
+                conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;").unwrap();
+                let valid_pw = RawPassword::new("ClaveValidaTest27#2026");
+
+                let hook = move || {
+                    let c = p_count.fetch_add(1, Ordering::SeqCst) + 1;
+                    if c == num_correct_threads {
+                        tx_p.send(()).unwrap();
+                    }
+                    let rx_lock = rx_r.lock().unwrap();
+                    let _ = rx_lock.recv();
+                };
+
+                service::verify_user_credentials_with_coordination(
+                    &mut conn,
+                    "operador1",
+                    &valid_pw,
+                    Some(&hook),
+                    None,
+                )
+            });
+            correct_handles.push(handle);
+        }
+
+        // Esperar a que ambos hilos con clave correcta hayan validado la contraseña y estén en pausa
+        rx_paused.recv().expect("Los hilos con clave correcta deben pausarse");
+
+        // Ejecutar el quinto intento incorrecto desde otra conexión para bloquear formalmente la cuenta
+        {
+            let mut wrong_conn = Connection::open(&db_path).unwrap();
+            wrong_conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;").unwrap();
+            let wrong_pw = RawPassword::new("ClaveErroneaProvocadora#5");
+            let wrong_res = service::verify_user_credentials(&mut wrong_conn, "operador1", &wrong_pw).unwrap();
+            assert!(matches!(wrong_res, AuthenticationResult::Failure(AuthenticationFailureReason::AccountLocked { .. })),
+                "El intento incorrecto debe aplicar el bloqueo");
+        }
+
+        // Reanudar los hilos con clave correcta
+        tx_resume.send(()).unwrap();
+        tx_resume.send(()).unwrap();
+
+        // Recoger resultados: AMBOS hilos correctos deben haber sido RECHAZADOS (AccountLocked)
+        for h in correct_handles {
+            let res = h.join().unwrap().unwrap();
+            assert!(matches!(res, AuthenticationResult::Failure(AuthenticationFailureReason::AccountLocked { .. })),
+                "Autenticación correcta en carrera debe ser rechazada porque la cuenta fue bloqueada concurrentemente");
+        }
+
+        // Verificar el estado final de la base de datos
+        let verify_conn = Connection::open(&db_path).unwrap();
+        let (attempts, locked): (i64, Option<String>) = verify_conn.query_row(
+            "SELECT failed_login_attempts, locked_until_utc FROM users WHERE username = 'operador1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+
+        assert_eq!(attempts, 5, "Los intentos deben registrar el bloqueo de 5");
+        assert!(locked.is_some(), "El estado de bloqueo debe permanecer activo sin haber sido limpiado");
+
+        let integrity: String = verify_conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(integrity, "ok");
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
+    // =========================================================================
+    // PRUEBA 28 (Prueba D Obligatoria - Prompt 03B.2B Sección 4 y 5):
+    // Autenticación después de expirar el bloqueo mediante control de reloj.
+    // =========================================================================
+    #[test]
+    fn test_28_authentication_after_lockout_expires_with_clock_control() {
+        use chrono::Duration as ChronoDuration;
+
+        let mut conn = create_test_auth_db();
+        let valid_pw = RawPassword::new("SupervisorExpira#2026");
+        let wrong_pw = RawPassword::new("WrongPassword!");
+
+        service::reset_user_password(&mut conn, "usr-sup-001", &valid_pw, false).unwrap();
+
+        // 1. Forzar bloqueo con 5 intentos fallidos en T0
+        let t0 = chrono::Utc::now();
+        for _ in 0..MAX_FAILED_ATTEMPTS {
+            let _ = service::verify_user_credentials_with_coordination(
+                &mut conn,
+                "supervisor1",
+                &wrong_pw,
+                None,
+                Some(t0),
+            ).unwrap();
+        }
+
+        // Confirmar bloqueo activo en T0
+        let locked: Option<String> = conn.query_row(
+            "SELECT locked_until_utc FROM users WHERE username = 'supervisor1'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert!(locked.is_some());
+
+        // 2. Intentar autenticación con clave correcta en T0 + 5 minutos (bloqueo aún vigente)
+        let t_5min = t0 + ChronoDuration::minutes(5);
+        let res_during_lock = service::verify_user_credentials_with_coordination(
+            &mut conn,
+            "supervisor1",
+            &valid_pw,
+            None,
+            Some(t_5min),
+        ).unwrap();
+
+        assert!(matches!(res_during_lock, AuthenticationResult::Failure(AuthenticationFailureReason::AccountLocked { .. })),
+            "Debe ser rechazada a los 5 minutos");
+
+        // 3. Intentar autenticación con clave correcta en T0 + 16 minutos (bloqueo expirado)
+        let t_16min = t0 + ChronoDuration::minutes(16);
+        let res_after_expiry = service::verify_user_credentials_with_coordination(
+            &mut conn,
+            "supervisor1",
+            &valid_pw,
+            None,
+            Some(t_16min),
+        ).unwrap();
+
+        match res_after_expiry {
+            AuthenticationResult::Success(user) => {
+                assert_eq!(user.username, "supervisor1");
+            }
+            other => panic!("Esperado Success tras expirar el bloqueo, obtenido: {:?}", other),
+        }
+
+        // 4. Validar que la decisión final atómica limpió los contadores en SQLite
+        let (attempts, locked_after): (i64, Option<String>) = conn.query_row(
+            "SELECT failed_login_attempts, locked_until_utc FROM users WHERE username = 'supervisor1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+
+        assert_eq!(attempts, 0, "Intentos deben reiniciarse a 0 tras éxito post-expiración");
+        assert_eq!(locked_after, None, "locked_until_utc debe limpiarse a NULL");
+    }
+
+    // =========================================================================
+    // PRUEBA 29 (Prueba E Obligatoria - Prompt 03B.2B Sección 4):
+    // Fallos de persistencia en la decisión final: fail-closed sin modificaciones parciales.
+    // =========================================================================
+    #[test]
+    fn test_29_persistence_and_transaction_failures_fail_closed_without_partial_updates() {
+        let mut conn = create_test_auth_db();
+        let valid_pw = RawPassword::new("ClaveValidaP29#2026");
+
+        service::reset_user_password(&mut conn, "usr-op-001", &valid_pw, false).unwrap();
+        conn.execute("UPDATE users SET failed_login_attempts = 2 WHERE username = 'operador1'", []).unwrap();
+
+        // Provocar fallo de persistencia en la decisión final atómica inyectando un trigger que aborte transacciones en users
+        conn.execute_batch("
+            CREATE TRIGGER fail_on_login_update
+            BEFORE UPDATE OF failed_login_attempts ON users
+            BEGIN
+                SELECT RAISE(FAIL, 'Error simulado de persistencia de transaccion');
+            END;
+        ").unwrap();
+
+        let res = service::verify_user_credentials(&mut conn, "operador1", &valid_pw);
+        assert!(res.is_err(), "Debe fallar con error ante fallo transaccional SQLite");
+
+        // Eliminar el trigger para consultar el estado
+        conn.execute("DROP TRIGGER fail_on_login_update", []).unwrap();
+
+        // Validar que el fallo transaccional provocó rollback y no alteró contadores parcialmente
+        let attempts: i64 = conn.query_row("SELECT failed_login_attempts FROM users WHERE username = 'operador1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(attempts, 2, "El contador debe mantenerse intacto (rollback completo)");
+    }
+
+    // =========================================================================
+    // PRUEBA 30 (Prueba F Obligatoria - Prompt 03B.2B Sección 4):
+    // Desactivación y cuarentena concurrentes durante la verificación de clave:
+    // La decisión final atómica rechaza con datos frescos.
+    // =========================================================================
+    #[test]
+    fn test_30_deactivation_and_quarantine_concurrent_with_authentication_rejects_stale_data() {
+        let temp_dir = std::env::temp_dir();
+        let db_path = temp_dir.join(format!("tempera_test_p30_{}.db", uuid::Uuid::new_v4()));
+
+        {
+            let mut setup_conn = setup_physical_test_db(&db_path);
+            let valid_pw = RawPassword::new("ClaveValidaTest30#2026");
+            service::reset_user_password(&mut setup_conn, "usr-op-001", &valid_pw, false).unwrap();
+        }
+
+        // Escenario 1: Desactivación concurrente (is_active = 0) mientras se calcula la clave
+        let (tx_paused_1, rx_paused_1) = std::sync::mpsc::channel();
+        let (tx_resume_1, rx_resume_1) = std::sync::mpsc::channel();
+        let p1_clone = db_path.clone();
+
+        let handle_auth = thread::spawn(move || {
+            let mut conn = Connection::open(&p1_clone).unwrap();
+            conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;").unwrap();
+            let pw = RawPassword::new("ClaveValidaTest30#2026");
+            let hook = move || {
+                tx_paused_1.send(()).unwrap();
+                rx_resume_1.recv().unwrap();
+            };
+            service::verify_user_credentials_with_coordination(&mut conn, "operador1", &pw, Some(&hook), None)
+        });
+
+        rx_paused_1.recv().unwrap();
+
+        // En otra conexión, el administrador desactiva la cuenta
+        {
+            let admin_conn = Connection::open(&db_path).unwrap();
+            admin_conn.execute("UPDATE users SET is_active = 0 WHERE username = 'operador1'", []).unwrap();
+        }
+
+        tx_resume_1.send(()).unwrap();
+        let res_deactivated = handle_auth.join().unwrap().unwrap();
+        assert!(matches!(res_deactivated, AuthenticationResult::Failure(AuthenticationFailureReason::AccountInactive)),
+            "La decisión atómica final debe rechazar cuenta desactivada concurrentemente");
+
+        // Reactivar para Escenario 2: Cuarentena concurrente
+        {
+            let admin_conn = Connection::open(&db_path).unwrap();
+            admin_conn.execute("UPDATE users SET is_active = 1 WHERE username = 'operador1'", []).unwrap();
+        }
+
+        let (tx_paused_2, rx_paused_2) = std::sync::mpsc::channel();
+        let (tx_resume_2, rx_resume_2) = std::sync::mpsc::channel();
+        let p2_clone = db_path.clone();
+
+        let handle_auth_2 = thread::spawn(move || {
+            let mut conn = Connection::open(&p2_clone).unwrap();
+            conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;").unwrap();
+            let pw = RawPassword::new("ClaveValidaTest30#2026");
+            let hook = move || {
+                tx_paused_2.send(()).unwrap();
+                rx_resume_2.recv().unwrap();
+            };
+            service::verify_user_credentials_with_coordination(&mut conn, "operador1", &pw, Some(&hook), None)
+        });
+
+        rx_paused_2.recv().unwrap();
+
+        // En otra conexión, se inserta la cuenta en cuarentena
+        {
+            let admin_conn = Connection::open(&db_path).unwrap();
+            admin_conn.execute(
+                "INSERT INTO historical_unresolved_accounts (user_id, original_role_value, quarantine_reason) VALUES ('usr-op-001', 'operator', 'Cuarentena de prueba')",
+                [],
+            ).unwrap();
+        }
+
+        tx_resume_2.send(()).unwrap();
+        let res_quarantined = handle_auth_2.join().unwrap().unwrap();
+        assert!(matches!(res_quarantined, AuthenticationResult::Failure(AuthenticationFailureReason::AccountQuarantined { .. })),
+            "La decisión atómica final debe rechazar cuenta puesta en cuarentena concurrentemente");
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    }
 }

@@ -14,4 +14,7 @@ pub use models::{
     AuthenticatedUser, VerifiedUserSummary, AuthenticationFailureReason, AuthenticationResult,
     VerifyCredentialsResponse, GENERIC_AUTH_ERROR_MESSAGE,
 };
-pub use service::{verify_user_credentials, reset_user_password, unlock_user_account, MAX_FAILED_ATTEMPTS, LOCKOUT_MINUTES};
+pub use service::{
+    verify_user_credentials, verify_user_credentials_with_coordination,
+    reset_user_password, unlock_user_account, MAX_FAILED_ATTEMPTS, LOCKOUT_MINUTES,
+};
