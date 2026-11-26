@@ -26,8 +26,15 @@ pub fn run() {
             log::info!("Directorio activo Local AppData: {:?}", app_local_dir);
             log::info!("Directorio de comprobación Roaming AppData: {:?}", app_roaming_dir);
 
-            let db_state = DbState::new_with_migration(app_roaming_dir.as_deref(), &app_local_dir)
-                .expect("Fallo crítico al inicializar base de datos SQLite en Local AppData");
+            let db_state = match DbState::new_with_migration(app_roaming_dir.as_deref(), &app_local_dir) {
+                Ok(state) => state,
+                Err(crate::error::TemperaError::Conflict(msg)) => {
+                    log::warn!("Instancia secundaria detectada: {}. Saliendo para preservar instancia única.", msg);
+                    app.handle().exit(0);
+                    return Ok(());
+                }
+                Err(e) => panic!("Fallo crítico al inicializar base de datos SQLite en Local AppData: {}", e),
+            };
 
             app.manage(db_state);
 

@@ -32,14 +32,33 @@ pub struct DbState {
     pub db_path: PathBuf,
     pub backup_dir: PathBuf,
     pub is_closing: AtomicBool,
+    pub instance_lock: Option<crate::auth::instance::SingleInstanceLock>,
 }
 
 impl DbState {
     /// Inicializa la base de datos en el directorio local de la aplicación (%LOCALAPPDATA% en Windows),
     /// ejecutando una migración segura desde la ubicación previa en Roaming si existiese.
+    /// Exige y retiene de forma exclusiva el bloqueo de instancia única antes de realizar cualquier
+    /// operación de base de datos o invalidación de sesiones.
     pub fn new_with_migration(roaming_dir: Option<&Path>, local_dir: &Path) -> TemperaResult<Self> {
         let db_path = migrate_storage_if_needed(roaming_dir, local_dir)?;
         let backup_dir = local_dir.join("tempera").join("backups");
+        let lock_path = local_dir.join("tempera").join("tempera_app.lock");
+
+        // 1. Adquirir de forma estricta el control de instancia única ANTES de cualquier operación
+        let instance_lock = match crate::auth::instance::SingleInstanceLock::acquire(&lock_path) {
+            Ok(lock) => lock,
+            Err(crate::auth::instance::SingleInstanceError::AlreadyRunning) => {
+                log::warn!("Instancia secundaria detectada: ya existe un proceso TEMPERA activo con el bloqueo de instancia.");
+                return Err(TemperaError::Conflict(
+                    "Ya existe una instancia de TEMPERA en ejecución. Arranque cancelado para preservar instancia única.".into(),
+                ));
+            }
+            Err(e) => {
+                log::error!("Fallo al adquirir bloqueo de instancia única: {}", e);
+                return Err(TemperaError::System(format!("Fallo de bloqueo de instancia: {}", e)));
+            }
+        };
 
         if !backup_dir.exists() {
             std::fs::create_dir_all(&backup_dir)?;
@@ -63,6 +82,7 @@ impl DbState {
         migrations::run_migrations(&mut conn)?;
 
         // Invalidar de forma atómica las sesiones huérfanas de ejecuciones anteriores
+        // (GARANTIZADO: Únicamente la instancia primaria que posee el bloqueo llega a este punto)
         if let Err(e) = crate::auth::session::invalidate_previous_sessions(&mut conn) {
             log::warn!("No se pudieron invalidar sesiones anteriores en el arranque: {}", e);
         }
@@ -72,6 +92,7 @@ impl DbState {
             db_path,
             backup_dir,
             is_closing: AtomicBool::new(false),
+            instance_lock: Some(instance_lock),
         })
     }
 
@@ -88,6 +109,7 @@ impl DbState {
             db_path: PathBuf::from(":memory:"),
             backup_dir: PathBuf::from("./target/test_backups"),
             is_closing: AtomicBool::new(false),
+            instance_lock: None,
         })
     }
 
@@ -116,6 +138,7 @@ impl DbState {
             db_path,
             backup_dir,
             is_closing: AtomicBool::new(false),
+            instance_lock: None,
         })
     }
 

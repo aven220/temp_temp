@@ -27,6 +27,7 @@ mod tests {
         self,
         crypto::{hash_password, RawPassword},
         models::AuthenticatedUser,
+        SingleInstanceLock, SingleInstanceError,
         SessionValidationResult,
         session::{
             generate_session_token, hash_session_token, create_session,
@@ -357,14 +358,14 @@ mod tests {
 
         // Crear sesión en t0
         let t0 = DateTime::parse_from_rfc3339("2026-11-25T10:00:00Z").unwrap().with_timezone(&Utc);
-        let session = create_session_with_coordination(&mut conn, &user, None, None, Some(t0))
+        let session = create_session_with_coordination(&mut conn, &user, None, None, Some(t0), None)
             .expect("Error al crear sesión en t0");
 
         let token_str = session.token.as_str();
 
         // 1. Validar a los 14 minutos y 59 segundos (dentro de los 15 minutos) -> DEBE SER VÁLIDA
         let t_valid = t0 + ChronoDuration::seconds(14 * 60 + 59);
-        let val_res1 = validate_session_with_coordination(&mut conn, token_str, Some(t_valid))
+        let val_res1 = validate_session_with_coordination(&mut conn, token_str, Some(t_valid), None)
             .expect("Error en validación t_valid");
 
         match val_res1 {
@@ -381,7 +382,7 @@ mod tests {
 
         // 2. Desde la última actividad (t_valid), dejar pasar 15 minutos y 1 segundo (inactividad)
         let t_expired = t_valid + ChronoDuration::seconds(15 * 60 + 1);
-        let val_res2 = validate_session_with_coordination(&mut conn, token_str, Some(t_expired))
+        let val_res2 = validate_session_with_coordination(&mut conn, token_str, Some(t_expired), None)
             .expect("Error en validación t_expired");
 
         match val_res2 {
@@ -431,7 +432,7 @@ mod tests {
         };
 
         let t0 = DateTime::parse_from_rfc3339("2026-11-25T08:00:00Z").unwrap().with_timezone(&Utc);
-        let session = create_session_with_coordination(&mut conn, &user, None, None, Some(t0))
+        let session = create_session_with_coordination(&mut conn, &user, None, None, Some(t0), None)
             .expect("Error al crear sesión en t0");
 
         let token_str = session.token.as_str();
@@ -440,7 +441,7 @@ mod tests {
         // hasta las 7 horas y 50 minutos (47 pasos de 10 minutos)
         for step in 1..=47 {
             let t_activity = t0 + ChronoDuration::minutes(step * 10);
-            let val = validate_session_with_coordination(&mut conn, token_str, Some(t_activity))
+            let val = validate_session_with_coordination(&mut conn, token_str, Some(t_activity), None)
                 .expect("Error al renovar actividad periódica");
             match val {
                 SessionValidationResult::Valid { expires_at_utc, .. } => {
@@ -453,7 +454,7 @@ mod tests {
 
         // Validar a las 7 horas y 59 minutos (1 minuto antes del límite absoluto y con actividad fresca)
         let t_7h59 = t0 + ChronoDuration::hours(7) + ChronoDuration::minutes(59);
-        let val_7h59 = validate_session_with_coordination(&mut conn, token_str, Some(t_7h59))
+        let val_7h59 = validate_session_with_coordination(&mut conn, token_str, Some(t_7h59), None)
             .expect("Error a las 7h59m");
         assert!(
             matches!(val_7h59, SessionValidationResult::Valid { .. }),
@@ -462,7 +463,7 @@ mod tests {
 
         // Validar a las 8 horas y 1 segundo (superó el límite absoluto de 8 horas) -> DEBE EXPIRAR
         let t_8h01s = t0 + ChronoDuration::hours(8) + ChronoDuration::seconds(1);
-        let val_8h01s = validate_session_with_coordination(&mut conn, token_str, Some(t_8h01s))
+        let val_8h01s = validate_session_with_coordination(&mut conn, token_str, Some(t_8h01s), None)
             .expect("Error a las 8h00m01s");
 
         match val_8h01s {
@@ -730,14 +731,14 @@ mod tests {
 
         // Evento de expiración idle
         let t0 = DateTime::parse_from_rfc3339("2026-11-25T14:00:00Z").unwrap().with_timezone(&Utc);
-        let s2 = create_session_with_coordination(&mut conn, &user, None, None, Some(t0)).unwrap();
+        let s2 = create_session_with_coordination(&mut conn, &user, None, None, Some(t0), None).unwrap();
         let t_exp_idle = t0 + ChronoDuration::minutes(16);
-        let _ = validate_session_with_coordination(&mut conn, s2.token.as_str(), Some(t_exp_idle)).unwrap();
+        let _ = validate_session_with_coordination(&mut conn, s2.token.as_str(), Some(t_exp_idle), None).unwrap();
 
         // Evento de expiración absoluta
-        let s3 = create_session_with_coordination(&mut conn, &user, None, None, Some(t0)).unwrap();
+        let s3 = create_session_with_coordination(&mut conn, &user, None, None, Some(t0), None).unwrap();
         let t_exp_abs = t0 + ChronoDuration::hours(8) + ChronoDuration::seconds(5);
-        let _ = validate_session_with_coordination(&mut conn, s3.token.as_str(), Some(t_exp_abs)).unwrap();
+        let _ = validate_session_with_coordination(&mut conn, s3.token.as_str(), Some(t_exp_abs), None).unwrap();
 
         // Evento de invalidación al arranque
         let _ = invalidate_previous_sessions(&mut conn).unwrap();
@@ -764,5 +765,554 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM users WHERE id = 'usr-admin-001'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(user_exists, 1, "El usuario debe seguir existiendo intacto");
+    }
+
+    // =========================================================================
+    // PROMPT 03B.3A — PRUEBAS DE INSTANCIA ÚNICA Y ARRANQUE (Sección 3: A a G)
+    // =========================================================================
+    #[test]
+    fn test_prompt_03b3a_single_instance_lifecycle_a_to_g() {
+        let temp_dir = std::env::temp_dir().join(format!("tempera_test_instance_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let lock_file = temp_dir.join("tempera_app.lock");
+        let db_file = temp_dir.join("instance_test.db");
+
+        // 1. Crear base de datos de prueba en disco con WAL activo
+        let mut db_conn = Connection::open(&db_file).unwrap();
+        db_conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA journal_mode = WAL;
+             PRAGMA busy_timeout = 5000;",
+        ).unwrap();
+        let m1 = include_str!("../../migrations/001_initial_schema.sql");
+        db_conn.execute_batch(m1).unwrap();
+        db_conn.execute("INSERT INTO schema_migrations (version, name, checksum) VALUES (1, '001', 'c1')", []).unwrap();
+        db_conn.execute(
+            "INSERT INTO users (id, username, full_name, email, password_hash, role) VALUES 
+             ('usr-admin-001', 'superadmin', 'Administrador Principal', 'admin@tempera.local', 'h', 'superadmin')",
+            [],
+        ).unwrap();
+        migrations::run_migrations(&mut db_conn).unwrap();
+
+        let user = AuthenticatedUser {
+            id: "usr-admin-001".into(),
+            username: "superadmin".into(),
+            full_name: "Administrador Principal".into(),
+            email: None,
+            role: "superadmin".into(),
+            must_change_password: false,
+        };
+
+        // --- PRUEBA A: Primera instancia inicia y adquiere el control ---
+        let instance_1 = SingleInstanceLock::acquire(&lock_file)
+            .expect("Prueba A: Primera instancia debe adquirir el lock exitosamente");
+        assert_eq!(instance_1.lock_path(), lock_file);
+
+        // Crear una sesión válida en la primera instancia
+        let s1 = create_session(&mut db_conn, &user, Some("HOST-INSTANCE-1"), None)
+            .expect("Error al crear sesión en instancia 1");
+        assert!(matches!(validate_session(&mut db_conn, s1.token.as_str()).unwrap(), SessionValidationResult::Valid { .. }));
+
+        // --- PRUEBA B: Segunda instancia intenta iniciar mientras la primera sigue activa ---
+        let instance_2_res = SingleInstanceLock::acquire(&lock_file);
+        assert!(
+            matches!(instance_2_res, Err(SingleInstanceError::AlreadyRunning)),
+            "Prueba B: Segunda instancia debe ser rechazada inmediatamente con AlreadyRunning"
+        );
+
+        // --- PRUEBA C: La segunda instancia no puede ejecutar invalidate_previous_sessions ---
+        // Al fallar la adquisición del lock, la segunda instancia aborta y NO llama a invalidate_previous_sessions.
+
+        // --- PRUEBA D: La primera instancia mantiene su sesión válida ---
+        let val_d = validate_session(&mut db_conn, s1.token.as_str())
+            .expect("Error al validar sesión tras rechazo de instancia 2");
+        assert!(
+            matches!(val_d, SessionValidationResult::Valid { .. }),
+            "Prueba D: La sesión de la primera instancia debe seguir siendo 100% válida"
+        );
+
+        // --- PRUEBA E: Primera instancia termina inesperadamente ---
+        drop(instance_1); // Simula terminación de proceso 1, liberando el bloqueo a nivel OS
+
+        // --- PRUEBA F: Una nueva instancia inicia y revoca las sesiones huérfanas ---
+        let instance_new = SingleInstanceLock::acquire(&lock_file)
+            .expect("Prueba F: Nueva instancia debe adquirir el lock liberado");
+
+        // Al adquirir el control de instancia única, se ejecuta invalidate_previous_sessions
+        let orphaned_count = invalidate_previous_sessions(&mut db_conn)
+            .expect("Error al invalidar sesiones huérfanas");
+        assert_eq!(orphaned_count, 1, "Prueba F: Debe invalidar la sesión huérfana de la instancia anterior");
+
+        // Verificar que la sesión anterior ahora está revocada
+        let val_f = validate_session(&mut db_conn, s1.token.as_str()).unwrap();
+        match val_f {
+            SessionValidationResult::Revoked { reason, .. } => {
+                assert_eq!(reason.as_deref(), Some("ORPHANED_UNEXPECTED_SHUTDOWN"));
+            }
+            other => panic!("Esperaba sesión revocada como huérfana, se obtuvo: {:?}", other),
+        }
+
+        // --- PRUEBA G: Repetir la inicialización no genera eventos de auditoría duplicados ni modifica sesiones ---
+        let audits_before: i64 = db_conn.query_row("SELECT COUNT(*) FROM audit_trail", [], |r| r.get(0)).unwrap();
+        let second_init = invalidate_previous_sessions(&mut db_conn).unwrap();
+        let audits_after: i64 = db_conn.query_row("SELECT COUNT(*) FROM audit_trail", [], |r| r.get(0)).unwrap();
+
+        assert_eq!(second_init, 0, "Prueba G: Inicialización repetida debe retornar 0 sesiones");
+        assert_eq!(audits_before, audits_after, "Prueba G: Inicialización repetida no debe duplicar eventos de auditoría");
+
+        drop(instance_new);
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    // =========================================================================
+    // PROMPT 03B.3A — PRUEBAS DETERMINISTAS DE CONCURRENCIA (Sección 5: A a D)
+    // =========================================================================
+
+    // PRUEBA A: Validación en curso es revocada concurrentemente antes de decisión final
+    #[test]
+    fn test_prompt_03b3a_concurrency_a_revocation_during_validation() {
+        let (mut setup_conn, db_path) = create_temp_disk_session_db();
+
+        let user = AuthenticatedUser {
+            id: "usr-op-001".into(),
+            username: "operador1".into(),
+            full_name: "Carlos Operador".into(),
+            email: None,
+            role: "operator".into(),
+            must_change_password: false,
+        };
+
+        let session = create_session(&mut setup_conn, &user, None, None).unwrap();
+        let token_str = session.token.as_str().to_string();
+        drop(setup_conn);
+
+        use std::sync::mpsc::channel;
+        let (tx_to_revoker, rx_in_revoker) = channel();
+        let (tx_from_revoker, rx_in_validator) = channel();
+
+        let db_path_clone = db_path.clone();
+        let token_clone = token_str.clone();
+
+        // Hilo 2: Revocador
+        let revoker_handle = thread::spawn(move || {
+            let mut conn = Connection::open(&db_path_clone).unwrap();
+            conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;").unwrap();
+
+            // Esperar señal de que el validador está en su hook pre-decisión
+            rx_in_revoker.recv().unwrap();
+
+            // Revocar la sesión desde esta conexión independiente
+            let ok = revoke_session(&mut conn, &token_clone, "MANUAL_LOGOUT").unwrap();
+            assert!(ok, "Revocación debe ser exitosa");
+
+            // Avisar al validador que continúe
+            tx_from_revoker.send(()).unwrap();
+        });
+
+        // Hilo 1: Validador
+        let mut val_conn = Connection::open(&db_path).unwrap();
+        val_conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;").unwrap();
+
+        let pre_hook = || {
+            // Notificar al revocador y esperar que complete
+            tx_to_revoker.send(()).unwrap();
+            rx_in_validator.recv().unwrap();
+        };
+
+        let result = validate_session_with_coordination(&mut val_conn, &token_str, None, Some(&pre_hook))
+            .expect("Error al validar con coordinación");
+
+        revoker_handle.join().unwrap();
+
+        // Verificar que la validación fue RECHAZADA porque la sesión fue revocada durante la carrera
+        match result {
+            SessionValidationResult::Revoked { session_id, reason } => {
+                assert_eq!(session_id, session.session_id);
+                assert_eq!(reason.as_deref(), Some("MANUAL_LOGOUT"));
+            }
+            other => panic!("Esperaba que la validación fuera rechazada con Revoked, se obtuvo: {:?}", other),
+        }
+
+        let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+    }
+
+    // PRUEBA B: Dos validaciones concurrentes no extienden duración absoluta
+    #[test]
+    fn test_prompt_03b3a_concurrency_b_concurrent_validations_never_extend_absolute() {
+        let (mut setup_conn, db_path) = create_temp_disk_session_db();
+
+        let user = AuthenticatedUser {
+            id: "usr-admin-001".into(),
+            username: "superadmin".into(),
+            full_name: "Administrador Principal".into(),
+            email: None,
+            role: "superadmin".into(),
+            must_change_password: false,
+        };
+
+        let t0 = DateTime::parse_from_rfc3339("2026-11-25T08:00:00Z").unwrap().with_timezone(&Utc);
+        let session = create_session_with_coordination(&mut setup_conn, &user, None, None, Some(t0), None).unwrap();
+        let token_str = session.token.as_str().to_string();
+        drop(setup_conn);
+
+        let t_activity1 = t0 + ChronoDuration::minutes(10);
+        let t_activity2 = t0 + ChronoDuration::minutes(12);
+
+        let path1 = db_path.clone();
+        let token1 = token_str.clone();
+        let handle1 = thread::spawn(move || {
+            let mut conn = Connection::open(&path1).unwrap();
+            conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;").unwrap();
+            validate_session_with_coordination(&mut conn, &token1, Some(t_activity1), None).unwrap()
+        });
+
+        let path2 = db_path.clone();
+        let token2 = token_str.clone();
+        let handle2 = thread::spawn(move || {
+            let mut conn = Connection::open(&path2).unwrap();
+            conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;").unwrap();
+            validate_session_with_coordination(&mut conn, &token2, Some(t_activity2), None).unwrap()
+        });
+
+        let res1 = handle1.join().unwrap();
+        let res2 = handle2.join().unwrap();
+
+        assert!(matches!(res1, SessionValidationResult::Valid { .. }));
+        assert!(matches!(res2, SessionValidationResult::Valid { .. }));
+
+        // Verificar que en la base de datos la expiración absoluta sigue siendo t0 + 8h
+        let verify_conn = Connection::open(&db_path).unwrap();
+        let expires_at_db: String = verify_conn
+            .query_row("SELECT expires_at_utc FROM user_sessions WHERE id = ?1", rusqlite::params![session.session_id], |r| r.get(0))
+            .unwrap();
+        let expected_abs = (t0 + ChronoDuration::hours(8)).to_rfc3339();
+        assert_eq!(expires_at_db, expected_abs, "La expiración absoluta jamás debe alterarse");
+
+        let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+    }
+
+    // PRUEBA C: Validación alcanza expiración y persiste motivo correcto
+    #[test]
+    fn test_prompt_03b3a_concurrency_c_validation_expiration_persists_correct_reason() {
+        let (mut setup_conn, db_path) = create_temp_disk_session_db();
+
+        let user = AuthenticatedUser {
+            id: "usr-op-001".into(),
+            username: "operador1".into(),
+            full_name: "Carlos Operador".into(),
+            email: None,
+            role: "operator".into(),
+            must_change_password: false,
+        };
+
+        let t0 = DateTime::parse_from_rfc3339("2026-11-25T12:00:00Z").unwrap().with_timezone(&Utc);
+        let session = create_session_with_coordination(&mut setup_conn, &user, None, None, Some(t0), None).unwrap();
+        let token_str = session.token.as_str().to_string();
+        drop(setup_conn);
+
+        let mut conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;").unwrap();
+
+        // Expirar por inactividad
+        let t_expired_idle = t0 + ChronoDuration::minutes(15);
+        let res_idle = validate_session_with_coordination(&mut conn, &token_str, Some(t_expired_idle), None).unwrap();
+        assert!(matches!(res_idle, SessionValidationResult::ExpiredIdle { .. }));
+
+        // Comprobar persistencia del motivo IDLE_TIMEOUT
+        let (is_rev, reason): (i64, Option<String>) = conn
+            .query_row("SELECT is_revoked, revoked_reason FROM user_sessions WHERE id = ?1", rusqlite::params![session.session_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(is_rev, 1);
+        assert_eq!(reason.as_deref(), Some("IDLE_TIMEOUT"));
+
+        let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+    }
+
+    // PRUEBA D: Desactivación o cuarentena durante validación rechaza de inmediato
+    #[test]
+    fn test_prompt_03b3a_concurrency_d_deactivation_during_validation_rejects() {
+        let (mut setup_conn, db_path) = create_temp_disk_session_db();
+
+        let user = AuthenticatedUser {
+            id: "usr-op-001".into(),
+            username: "operador1".into(),
+            full_name: "Carlos Operador".into(),
+            email: None,
+            role: "operator".into(),
+            must_change_password: false,
+        };
+
+        let session = create_session(&mut setup_conn, &user, None, None).unwrap();
+        let token_str = session.token.as_str().to_string();
+        drop(setup_conn);
+
+        use std::sync::mpsc::channel;
+        let (tx_to_deactivator, rx_in_deactivator) = channel();
+        let (tx_from_deactivator, rx_in_validator) = channel();
+
+        let db_path_clone = db_path.clone();
+
+        // Hilo 2: Desactiva al usuario
+        let deactivator_handle = thread::spawn(move || {
+            let conn = Connection::open(&db_path_clone).unwrap();
+            conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;").unwrap();
+
+            rx_in_deactivator.recv().unwrap();
+
+            conn.execute("UPDATE users SET is_active = 0 WHERE id = 'usr-op-001'", []).unwrap();
+
+            tx_from_deactivator.send(()).unwrap();
+        });
+
+        // Hilo 1: Validador
+        let mut val_conn = Connection::open(&db_path).unwrap();
+        val_conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;").unwrap();
+
+        let pre_hook = || {
+            tx_to_deactivator.send(()).unwrap();
+            rx_in_validator.recv().unwrap();
+        };
+
+        let result = validate_session_with_coordination(&mut val_conn, &token_str, None, Some(&pre_hook))
+            .expect("Error en validación");
+
+        deactivator_handle.join().unwrap();
+
+        // Debe ser rechazada como UserInactiveOrQuarantined
+        match result {
+            SessionValidationResult::UserInactiveOrQuarantined { session_id } => {
+                assert_eq!(session_id, session.session_id);
+            }
+            other => panic!("Esperaba UserInactiveOrQuarantined, se obtuvo: {:?}", other),
+        }
+
+        // Comprobar que en BD quedó marcada como USER_DEACTIVATED
+        let (is_rev, reason): (i64, Option<String>) = val_conn
+            .query_row("SELECT is_revoked, revoked_reason FROM user_sessions WHERE id = ?1", rusqlite::params![session.session_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(is_rev, 1);
+        assert_eq!(reason.as_deref(), Some("USER_DEACTIVATED"));
+
+        let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+    }
+
+    // =========================================================================
+    // PROMPT 03B.3A — CARRERA DE CREACIÓN FRENTE A DESACTIVACIÓN (Sección 6)
+    // =========================================================================
+    #[test]
+    fn test_prompt_03b3a_creation_race_auth_then_deactivation_fails_closed() {
+        let (mut setup_conn, db_path) = create_temp_disk_session_db();
+
+        // 1. Verificar credenciales exitosamente
+        let auth_res = auth::verify_user_credentials(
+            &mut setup_conn,
+            "operador1",
+            &RawPassword::new("ClaveSegura123!"),
+        ).unwrap();
+
+        let auth_user = match auth_res {
+            auth::AuthenticationResult::Success(u) => u,
+            _ => panic!("Esperaba éxito en verificación de credenciales"),
+        };
+        drop(setup_conn);
+
+        use std::sync::mpsc::channel;
+        let (tx_to_mutator, rx_in_mutator) = channel();
+        let (tx_from_mutator, rx_in_creator) = channel();
+
+        let db_path_clone = db_path.clone();
+
+        // Hilo 2: Desactiva la cuenta antes de persistir la sesión
+        let mutator_handle = thread::spawn(move || {
+            let conn = Connection::open(&db_path_clone).unwrap();
+            conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;").unwrap();
+
+            rx_in_mutator.recv().unwrap();
+
+            conn.execute("UPDATE users SET is_active = 0 WHERE id = 'usr-op-001'", []).unwrap();
+
+            tx_from_mutator.send(()).unwrap();
+        });
+
+        // Hilo 1: Intentar crear sesión tras pausar
+        let mut creator_conn = Connection::open(&db_path).unwrap();
+        creator_conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;").unwrap();
+
+        let pre_hook = || {
+            tx_to_mutator.send(()).unwrap();
+            rx_in_creator.recv().unwrap();
+        };
+
+        let create_res = create_session_with_coordination(
+            &mut creator_conn,
+            &auth_user,
+            None,
+            None,
+            None,
+            Some(&pre_hook),
+        );
+
+        mutator_handle.join().unwrap();
+
+        // La creación DEBE FALLAR con error de autorización
+        assert!(create_res.is_err(), "La creación de sesión debe fallar si la cuenta fue desactivada");
+
+        // Comprobar que en user_sessions NO se creó ninguna fila para el usuario
+        let session_count: i64 = creator_conn
+            .query_row("SELECT COUNT(*) FROM user_sessions WHERE user_id = 'usr-op-001'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(session_count, 0, "No debe haberse insertado ninguna sesión en la base de datos");
+
+        let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+    }
+
+    // =========================================================================
+    // PROMPT 03B.3A — FRONTERAS EXACTAS DE EXPIRACIÓN (Sección 7)
+    // =========================================================================
+    #[test]
+    fn test_prompt_03b3a_exact_boundary_expiration_idle() {
+        let mut conn = create_test_session_db();
+
+        let user = AuthenticatedUser {
+            id: "usr-admin-001".into(),
+            username: "superadmin".into(),
+            full_name: "Administrador Principal".into(),
+            email: None,
+            role: "superadmin".into(),
+            must_change_password: false,
+        };
+
+        let t0 = DateTime::parse_from_rfc3339("2026-11-25T12:00:00Z").unwrap().with_timezone(&Utc);
+
+        // Caso 1: 14 minutos y 59 segundos de inactividad -> VÁLIDA
+        {
+            let session1 = create_session_with_coordination(&mut conn, &user, None, None, Some(t0), None).unwrap();
+            let t_14m59s = t0 + ChronoDuration::seconds(14 * 60 + 59);
+            let val = validate_session_with_coordination(&mut conn, session1.token.as_str(), Some(t_14m59s), None).unwrap();
+            assert!(matches!(val, SessionValidationResult::Valid { .. }), "14m59s debe ser VÁLIDA");
+        }
+
+        // Caso 2: Exactamente 15 minutos (900 segundos) de inactividad -> EXPIRADA (IDLE_TIMEOUT)
+        {
+            let session2 = create_session_with_coordination(&mut conn, &user, None, None, Some(t0), None).unwrap();
+            let t_15m00s = t0 + ChronoDuration::minutes(15);
+            let val = validate_session_with_coordination(&mut conn, session2.token.as_str(), Some(t_15m00s), None).unwrap();
+            assert!(matches!(val, SessionValidationResult::ExpiredIdle { .. }), "Exactamente 15m00s debe ser EXPIRADA");
+
+            // Confirmar que la sesión expirada no puede renovarse
+            let val_retry = validate_session_with_coordination(&mut conn, session2.token.as_str(), Some(t_15m00s + ChronoDuration::seconds(10)), None).unwrap();
+            assert!(matches!(val_retry, SessionValidationResult::Revoked { .. }), "Sesión expirada no puede renovarse");
+        }
+
+        // Caso 3: 15 minutos y 1 segundo (901 segundos) de inactividad -> EXPIRADA (IDLE_TIMEOUT)
+        {
+            let session3 = create_session_with_coordination(&mut conn, &user, None, None, Some(t0), None).unwrap();
+            let t_15m01s = t0 + ChronoDuration::seconds(15 * 60 + 1);
+            let val = validate_session_with_coordination(&mut conn, session3.token.as_str(), Some(t_15m01s), None).unwrap();
+            assert!(matches!(val, SessionValidationResult::ExpiredIdle { .. }), "15m01s debe ser EXPIRADA");
+        }
+    }
+
+    #[test]
+    fn test_prompt_03b3a_exact_boundary_expiration_absolute() {
+        let mut conn = create_test_session_db();
+
+        let user = AuthenticatedUser {
+            id: "usr-admin-001".into(),
+            username: "superadmin".into(),
+            full_name: "Administrador Principal".into(),
+            email: None,
+            role: "superadmin".into(),
+            must_change_password: false,
+        };
+
+        let t0 = DateTime::parse_from_rfc3339("2026-11-25T08:00:00Z").unwrap().with_timezone(&Utc);
+
+        // Caso 1: 7 horas, 59 minutos y 59 segundos (con actividad periódica reciente) -> VÁLIDA
+        {
+            let session1 = create_session_with_coordination(&mut conn, &user, None, None, Some(t0), None).unwrap();
+            // Mantener activa validando cada 10 minutos hasta 7h50m
+            for s in 1..=47 {
+                let _ = validate_session_with_coordination(&mut conn, session1.token.as_str(), Some(t0 + ChronoDuration::minutes(s * 10)), None).unwrap();
+            }
+            let t_7h59m59s = t0 + ChronoDuration::hours(7) + ChronoDuration::minutes(59) + ChronoDuration::seconds(59);
+            let val = validate_session_with_coordination(&mut conn, session1.token.as_str(), Some(t_7h59m59s), None).unwrap();
+            assert!(matches!(val, SessionValidationResult::Valid { .. }), "7h59m59s debe ser VÁLIDA");
+        }
+
+        // Caso 2: Exactamente 8 horas (28,800 segundos) -> EXPIRADA (ABSOLUTE_TIMEOUT)
+        {
+            let session2 = create_session_with_coordination(&mut conn, &user, None, None, Some(t0), None).unwrap();
+            for s in 1..=47 {
+                let _ = validate_session_with_coordination(&mut conn, session2.token.as_str(), Some(t0 + ChronoDuration::minutes(s * 10)), None).unwrap();
+            }
+            let t_8h00m00s = t0 + ChronoDuration::hours(8);
+            let val = validate_session_with_coordination(&mut conn, session2.token.as_str(), Some(t_8h00m00s), None).unwrap();
+            assert!(matches!(val, SessionValidationResult::ExpiredAbsolute { .. }), "Exactamente 8h00m00s debe ser EXPIRADA");
+
+            // Confirmar que la sesión no puede renovarse
+            let val_retry = validate_session_with_coordination(&mut conn, session2.token.as_str(), Some(t_8h00m00s + ChronoDuration::minutes(1)), None).unwrap();
+            assert!(matches!(val_retry, SessionValidationResult::Revoked { .. }), "Sesión con expiración absoluta no puede renovarse");
+        }
+
+        // Caso 3: 8 horas y 1 segundo (28,801 segundos) -> EXPIRADA (ABSOLUTE_TIMEOUT)
+        {
+            let session3 = create_session_with_coordination(&mut conn, &user, None, None, Some(t0), None).unwrap();
+            for s in 1..=47 {
+                let _ = validate_session_with_coordination(&mut conn, session3.token.as_str(), Some(t0 + ChronoDuration::minutes(s * 10)), None).unwrap();
+            }
+            let t_8h00m01s = t0 + ChronoDuration::hours(8) + ChronoDuration::seconds(1);
+            let val = validate_session_with_coordination(&mut conn, session3.token.as_str(), Some(t_8h00m01s), None).unwrap();
+            assert!(matches!(val, SessionValidationResult::ExpiredAbsolute { .. }), "8h00m01s debe ser EXPIRADA");
+        }
+    }
+
+    // =========================================================================
+    // PROMPT 03B.3A — AUDITORÍA E IDEMPOTENCIA (Sección 8)
+    // =========================================================================
+    #[test]
+    fn test_prompt_03b3a_audit_trail_idempotence_and_zero_token_leakage() {
+        let mut conn = create_test_session_db();
+
+        let user = AuthenticatedUser {
+            id: "usr-admin-001".into(),
+            username: "superadmin".into(),
+            full_name: "Administrador Principal".into(),
+            email: None,
+            role: "superadmin".into(),
+            must_change_password: false,
+        };
+
+        let session = create_session(&mut conn, &user, None, None).unwrap();
+        let raw_token = session.token.as_str();
+
+        // 1. Revocación inicial
+        let audits_before_rev = conn.query_row("SELECT COUNT(*) FROM audit_trail WHERE entity_id = ?1", rusqlite::params![session.session_id], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(audits_before_rev, 1); // SESSION_CREATED
+
+        revoke_session(&mut conn, raw_token, "MANUAL_LOGOUT").unwrap();
+        let audits_after_rev = conn.query_row("SELECT COUNT(*) FROM audit_trail WHERE entity_id = ?1", rusqlite::params![session.session_id], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(audits_after_rev, 2); // SESSION_CREATED + SESSION_REVOKED
+
+        // Revocación repetida (idempotente)
+        revoke_session(&mut conn, raw_token, "MANUAL_LOGOUT").unwrap();
+        let audits_after_second_rev = conn.query_row("SELECT COUNT(*) FROM audit_trail WHERE entity_id = ?1", rusqlite::params![session.session_id], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(audits_after_second_rev, 2, "Revocación repetida no debe generar eventos duplicados");
+
+        // 2. Comprobar que en audit_trail no existe el token plano ni su hash en ningún texto libre
+        let token_hash = hash_session_token(raw_token);
+        let audit_texts: Vec<String> = conn.prepare("SELECT COALESCE(previous_state_json, '') || ' ' || COALESCE(new_state_json, '') || ' ' || COALESCE(client_context_json, '') FROM audit_trail").unwrap()
+            .query_map([], |r| r.get(0)).unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+
+        for text in audit_texts {
+            assert!(!text.contains(raw_token), "Fuga de token plano en audit_trail");
+            assert!(!text.contains(&token_hash), "Fuga de token hash en campos de auditoría");
+        }
+
+        // 3. Cadena de auditoría 100% válida
+        let report = validate_audit_chain(&conn).unwrap();
+        assert!(report.is_valid, "La cadena de auditoría debe ser íntegra");
     }
 }

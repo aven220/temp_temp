@@ -255,7 +255,7 @@ pub fn create_session(
     create_session_internal(conn, user, client_machine_name, os_user_name, None)
 }
 
-/// Función exclusiva de pruebas para crear sesiones con control temporal determinista.
+/// Función exclusiva de pruebas para crear sesiones con control temporal y coordinación determinista.
 #[cfg(test)]
 pub fn create_session_with_coordination(
     conn: &mut Connection,
@@ -263,7 +263,11 @@ pub fn create_session_with_coordination(
     client_machine_name: Option<&str>,
     os_user_name: Option<&str>,
     simulated_now: Option<DateTime<Utc>>,
+    pre_tx_hook: Option<&dyn Fn()>,
 ) -> TemperaResult<CreatedSession> {
+    if let Some(hook) = pre_tx_hook {
+        hook();
+    }
     create_session_internal(conn, user, client_machine_name, os_user_name, simulated_now)
 }
 
@@ -386,13 +390,17 @@ pub fn validate_session(
     validate_session_internal(conn, token, None)
 }
 
-/// Función exclusiva de pruebas para validar sesiones con tiempo simulado determinista.
+/// Función exclusiva de pruebas para validar sesiones con tiempo simulado y coordinación determinista.
 #[cfg(test)]
 pub fn validate_session_with_coordination(
     conn: &mut Connection,
     token: &str,
     simulated_now: Option<DateTime<Utc>>,
+    pre_decision_hook: Option<&dyn Fn()>,
 ) -> TemperaResult<SessionValidationResult> {
+    if let Some(hook) = pre_decision_hook {
+        hook();
+    }
     validate_session_internal(conn, token, simulated_now)
 }
 

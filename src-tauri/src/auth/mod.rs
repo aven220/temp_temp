@@ -2,6 +2,7 @@ pub mod crypto;
 pub mod models;
 pub mod service;
 pub mod session;
+pub mod instance;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -28,6 +29,7 @@ pub use session::{
     SessionToken, CreatedSession, SessionValidationResult,
     IDLE_TIMEOUT_MINUTES, ABSOLUTE_TIMEOUT_HOURS,
 };
+pub use instance::{SingleInstanceLock, SingleInstanceError};
 
 #[cfg(test)]
 pub use service::verify_user_credentials_with_coordination;
