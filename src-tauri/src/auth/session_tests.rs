@@ -16,6 +16,9 @@
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::io::{BufRead, BufReader, Write};
+    use std::path::Path;
+    use std::process::{Command, Stdio};
     use std::sync::Arc;
     use std::thread;
     use std::time::Duration;
@@ -865,6 +868,431 @@ mod tests {
     }
 
     // =========================================================================
+    // PROMPT 03B.3B — PRUEBA REAL DE INSTANCIA ÚNICA ENTRE PROCESOS (Sección 2: A a H)
+    // =========================================================================
+
+    fn run_multiprocess_worker(role: &str) {
+        let local_dir = std::env::var("TEMPERA_MP_LOCAL_DIR")
+            .expect("TEMPERA_MP_LOCAL_DIR missing in worker");
+        let local_dir_path = Path::new(&local_dir);
+        let pid = std::process::id();
+
+        match role {
+            "ROLE_A" => {
+                let db_state = match crate::db::DbState::new_with_migration(None, local_dir_path) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("ROLE_A new_with_migration failed: {}", e);
+                        std::process::exit(10);
+                    }
+                };
+
+                let user = AuthenticatedUser {
+                    id: "usr-admin-001".into(),
+                    username: "superadmin".into(),
+                    full_name: "Administrador Principal".into(),
+                    email: None,
+                    role: "superadmin".into(),
+                    must_change_password: false,
+                };
+
+                let session = db_state.with_write_conn(|conn| {
+                    create_session(conn, &user, Some("HOST-PROC-A"), Some("os-user-a"))
+                }).expect("ROLE_A create_session failed");
+
+                println!("MP_STATUS:READY_A:{}:{}:{}", pid, session.session_id, session.token.as_str());
+                let _ = std::io::stdout().flush();
+
+                // Esperar señal por stdin para salida limpia
+                let mut line = String::new();
+                let _ = std::io::stdin().read_line(&mut line);
+
+                drop(db_state);
+                println!("MP_STATUS:CLEAN_EXIT_A:{}", pid);
+                let _ = std::io::stdout().flush();
+                std::process::exit(0);
+            }
+            "ROLE_B" => {
+                let res = crate::db::DbState::new_with_migration(None, local_dir_path);
+                match res {
+                    Err(crate::error::TemperaError::Conflict(msg)) => {
+                        println!("MP_STATUS:REJECTED_B:{}:{}", pid, msg);
+                        let _ = std::io::stdout().flush();
+                        std::process::exit(42);
+                    }
+                    Ok(_) => {
+                        println!("MP_STATUS:UNEXPECTED_OK_B:{}", pid);
+                        let _ = std::io::stdout().flush();
+                        std::process::exit(1);
+                    }
+                    Err(e) => {
+                        println!("MP_STATUS:OTHER_ERROR_B:{}:{}", pid, e);
+                        let _ = std::io::stdout().flush();
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "ROLE_C" => {
+                let db_state = match crate::db::DbState::new_with_migration(None, local_dir_path) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("ROLE_C new_with_migration failed: {}", e);
+                        std::process::exit(11);
+                    }
+                };
+                println!("MP_STATUS:READY_C:{}", pid);
+                let _ = std::io::stdout().flush();
+                drop(db_state);
+                std::process::exit(0);
+            }
+            "ROLE_ABRUPT" => {
+                let db_state = match crate::db::DbState::new_with_migration(None, local_dir_path) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("ROLE_ABRUPT new_with_migration failed: {}", e);
+                        std::process::exit(12);
+                    }
+                };
+
+                let user = AuthenticatedUser {
+                    id: "usr-admin-001".into(),
+                    username: "superadmin".into(),
+                    full_name: "Administrador Principal".into(),
+                    email: None,
+                    role: "superadmin".into(),
+                    must_change_password: false,
+                };
+
+                let session = db_state.with_write_conn(|conn| {
+                    create_session(conn, &user, Some("HOST-PROC-ABRUPT"), Some("os-user-abrupt"))
+                }).expect("ROLE_ABRUPT create_session failed");
+
+                println!("MP_STATUS:READY_ABRUPT:{}:{}", pid, session.session_id);
+                let _ = std::io::stdout().flush();
+
+                // Esperar ser terminado abruptamente por el proceso padre (SIGKILL)
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+            "ROLE_RECOVERY" => {
+                let db_state = match crate::db::DbState::new_with_migration(None, local_dir_path) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("ROLE_RECOVERY new_with_migration failed: {}", e);
+                        std::process::exit(13);
+                    }
+                };
+
+                let orphaned_count: i64 = db_state.with_read_conn(|conn| {
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM user_sessions WHERE is_revoked = 1 AND revoked_reason = 'ORPHANED_UNEXPECTED_SHUTDOWN'",
+                        [],
+                        |r| r.get(0),
+                    ).map_err(crate::error::TemperaError::Database)
+                }).unwrap();
+
+                println!("MP_STATUS:RECOVERY_DONE:{}:{}", pid, orphaned_count);
+                let _ = std::io::stdout().flush();
+                drop(db_state);
+                std::process::exit(0);
+            }
+            "ROLE_RECOVERY_IDEMPOTENT" => {
+                let db_state = match crate::db::DbState::new_with_migration(None, local_dir_path) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("ROLE_RECOVERY_IDEMPOTENT new_with_migration failed: {}", e);
+                        std::process::exit(14);
+                    }
+                };
+
+                println!("MP_STATUS:IDEMPOTENT_DONE:{}", pid);
+                let _ = std::io::stdout().flush();
+                drop(db_state);
+                std::process::exit(0);
+            }
+            unknown => {
+                eprintln!("Unknown worker role: {}", unknown);
+                std::process::exit(99);
+            }
+        }
+    }
+
+    #[test]
+    fn test_multiprocess_worker_entrypoint() {
+        let role = match std::env::var("TEMPERA_MP_ROLE") {
+            Ok(r) => r,
+            Err(_) => return, // Invocado normalmente en cargo test, retornar sin fallo
+        };
+        run_multiprocess_worker(&role);
+    }
+
+    #[test]
+    fn test_prompt_03b3b_multiprocess_lifecycle_a_to_h() {
+        if std::env::var("TEMPERA_MP_ROLE").is_ok() {
+            return; // Proceso hijo, evitar recursión
+        }
+
+        let exe_path = std::env::current_exe().expect("current_exe failed");
+        let temp_dir = std::env::temp_dir().join(format!("tempera_mp_lifecycle_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let local_dir_str = temp_dir.to_str().unwrap().to_string();
+
+        let os_name = std::env::consts::OS;
+        println!("== INICIO PRUEBA MULTIPROCESO A-H (Plataforma: {}) ==", os_name);
+
+        // =====================================================================
+        // ESCENARIO A: Proceso A inicia y adquiere el bloqueo a nivel de OS
+        // =====================================================================
+        let mut child_a = Command::new(&exe_path)
+            .args(["auth::session_tests::tests::test_multiprocess_worker_entrypoint", "--exact", "--nocapture"])
+            .env("TEMPERA_MP_ROLE", "ROLE_A")
+            .env("TEMPERA_MP_LOCAL_DIR", &local_dir_str)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("Fallo al spawnear Proceso A");
+
+        let pid_a = child_a.id();
+        println!("Proceso A iniciado con PID real: {}", pid_a);
+
+        let mut child_a_reader = BufReader::new(child_a.stdout.take().unwrap());
+        let mut ready_line_a = String::new();
+        loop {
+            let mut line = String::new();
+            if child_a_reader.read_line(&mut line).expect("Fallo al leer stdout de Proceso A") == 0 {
+                break;
+            }
+            if line.starts_with("MP_STATUS:READY_A") {
+                ready_line_a = line;
+                break;
+            }
+        }
+
+        assert!(ready_line_a.starts_with("MP_STATUS:READY_A"), "Proceso A debe reportar READY_A: {}", ready_line_a);
+        let parts_a: Vec<&str> = ready_line_a.trim().split(':').collect();
+        assert_eq!(parts_a.len(), 5, "Formato READY_A: MP_STATUS:READY_A:PID:SESSION_ID:TOKEN");
+        let reported_pid_a: u32 = parts_a[2].parse().unwrap();
+        let session_id_a = parts_a[3].to_string();
+        let token_a = parts_a[4].to_string();
+        assert_eq!(reported_pid_a, pid_a, "El PID reportado por Proceso A debe coincidir con el PID del SO");
+
+        // Comprobar que el archivo de bloqueo existe y está bloqueado
+        let lock_file = temp_dir.join("tempera").join("tempera_app.lock");
+        assert!(lock_file.exists(), "El archivo de bloqueo físico debe existir");
+
+        // Intentar adquirir desde el proceso coordinador debe fallar con AlreadyRunning
+        let coord_lock_res = SingleInstanceLock::acquire(&lock_file);
+        assert!(matches!(coord_lock_res, Err(SingleInstanceError::AlreadyRunning)),
+            "El bloqueo debe estar retenido exclusivamente por el Proceso A a nivel de kernel");
+
+        // =====================================================================
+        // ESCENARIO B: Proceso B intenta iniciar independientemente y es rechazado
+        // =====================================================================
+        let child_b = Command::new(&exe_path)
+            .args(["auth::session_tests::tests::test_multiprocess_worker_entrypoint", "--exact", "--nocapture"])
+            .env("TEMPERA_MP_ROLE", "ROLE_B")
+            .env("TEMPERA_MP_LOCAL_DIR", &local_dir_str)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("Fallo al spawnear Proceso B");
+
+        let pid_b = child_b.id();
+        println!("Proceso B iniciado con PID real: {} (esperando rechazo)", pid_b);
+        assert_ne!(pid_b, pid_a, "Proceso B debe tener un PID de SO diferente al Proceso A");
+
+        let b_output = child_b.wait_with_output().expect("Fallo al esperar Proceso B");
+        let b_stdout = String::from_utf8_lossy(&b_output.stdout);
+        println!("Proceso B terminó con status: {:?}, stdout: {}", b_output.status, b_stdout.trim());
+
+        assert_eq!(b_output.status.code(), Some(42), "Proceso B debe salir con código 42 al ser rechazado");
+        assert!(b_stdout.contains("MP_STATUS:REJECTED_B"), "Proceso B debe reportar REJECTED_B");
+
+        // =====================================================================
+        // ESCENARIO C: La sesión activa de A continúa válida tras el intento de B
+        // =====================================================================
+        let db_file = temp_dir.join("tempera").join("tempera_data.db");
+        {
+            let mut read_conn = Connection::open(&db_file).expect("Fallo al abrir DB para lectura");
+            read_conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;").unwrap();
+            let val_res = validate_session(&mut read_conn, &token_a).expect("Fallo al validar sesión de A");
+            match val_res {
+                SessionValidationResult::Valid { user, .. } => {
+                    assert_eq!(user.id, "usr-admin-001");
+                    println!("Sesión de Proceso A verificada como 100% VÁLIDA tras intento de B");
+                }
+                other => panic!("La sesión de A debía permanecer válida, pero fue: {:?}", other),
+            }
+        }
+
+        // =====================================================================
+        // ESCENARIO D: La BD no recibe invalidaciones ni eventos de arranque de B
+        // =====================================================================
+        {
+            let read_conn = Connection::open(&db_file).expect("Fallo al abrir DB");
+            read_conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;").unwrap();
+            let session_revoked: i64 = read_conn.query_row(
+                "SELECT is_revoked FROM user_sessions WHERE id = ?1",
+                rusqlite::params![session_id_a],
+                |r| r.get(0),
+            ).unwrap();
+            assert_eq!(session_revoked, 0, "La sesión de A no debe estar revocada");
+
+            let invalidation_count: i64 = read_conn.query_row(
+                "SELECT COUNT(*) FROM audit_trail WHERE action = 'PREVIOUS_SESSIONS_INVALIDATED'",
+                [],
+                |r| r.get(0),
+            ).unwrap();
+            assert_eq!(invalidation_count, 0, "No debe existir ningún evento de invalidación generado por B");
+        }
+
+        // =====================================================================
+        // ESCENARIO E: Proceso A termina normalmente y libera el bloqueo
+        // =====================================================================
+        {
+            let stdin_a = child_a.stdin.as_mut().expect("Proceso A stdin");
+            writeln!(stdin_a, "EXIT").expect("Fallo al enviar señal de salida a A");
+            drop(child_a.stdin.take());
+        }
+
+        let a_status = child_a.wait().expect("Fallo al esperar terminación limpia de Proceso A");
+        println!("Proceso A terminó limpiamente con status: {:?}", a_status);
+        assert!(a_status.success(), "Proceso A debe haber terminado con éxito (código 0)");
+
+        // =====================================================================
+        // ESCENARIO F: Proceso C inicia correctamente tras terminar A
+        // =====================================================================
+        let child_c = Command::new(&exe_path)
+            .args(["auth::session_tests::tests::test_multiprocess_worker_entrypoint", "--exact", "--nocapture"])
+            .env("TEMPERA_MP_ROLE", "ROLE_C")
+            .env("TEMPERA_MP_LOCAL_DIR", &local_dir_str)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("Fallo al spawnear Proceso C");
+
+        let pid_c = child_c.id();
+        println!("Proceso C iniciado con PID real: {}", pid_c);
+        let c_output = child_c.wait_with_output().expect("Fallo al esperar Proceso C");
+        let c_stdout = String::from_utf8_lossy(&c_output.stdout);
+        println!("Proceso C terminó con status: {:?}, stdout: {}", c_output.status, c_stdout.trim());
+        assert!(c_output.status.success(), "Proceso C debe adquirir el bloqueo liberado e inicializar exitosamente");
+        assert!(c_stdout.contains("MP_STATUS:READY_C"));
+
+        // =====================================================================
+        // ESCENARIO G: Proceso A termina abruptamente (SIGKILL); nuevo proceso
+        //              adquiere el bloqueo liberado por el OS y recupera huérfanas
+        // =====================================================================
+        let mut child_abrupt = Command::new(&exe_path)
+            .args(["auth::session_tests::tests::test_multiprocess_worker_entrypoint", "--exact", "--nocapture"])
+            .env("TEMPERA_MP_ROLE", "ROLE_ABRUPT")
+            .env("TEMPERA_MP_LOCAL_DIR", &local_dir_str)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("Fallo al spawnear Proceso Abrupto");
+
+        let pid_abrupt = child_abrupt.id();
+        println!("Proceso Abrupto iniciado con PID real: {}", pid_abrupt);
+
+        let mut abrupt_reader = BufReader::new(child_abrupt.stdout.take().unwrap());
+        let mut ready_abrupt_line = String::new();
+        loop {
+            let mut line = String::new();
+            if abrupt_reader.read_line(&mut line).expect("Fallo al leer stdout de Proceso Abrupto") == 0 {
+                break;
+            }
+            if line.starts_with("MP_STATUS:READY_ABRUPT") {
+                ready_abrupt_line = line;
+                break;
+            }
+        }
+        assert!(ready_abrupt_line.starts_with("MP_STATUS:READY_ABRUPT"), "Fallo al obtener estado de Proceso Abrupto: {}", ready_abrupt_line);
+        let parts_abrupt: Vec<&str> = ready_abrupt_line.trim().split(':').collect();
+        let session_id_abrupt = parts_abrupt[3].to_string();
+        println!("Proceso Abrupto creó sesión activa: {}", session_id_abrupt);
+
+        // MATAR ABRUPTAMENTE al Proceso con SIGKILL (child.kill())
+        println!("Enviando SIGKILL a Proceso Abrupto (PID: {})...", pid_abrupt);
+        child_abrupt.kill().expect("Fallo al matar Proceso Abrupto");
+        let abrupt_status = child_abrupt.wait().expect("Fallo al esperar proceso abrupto");
+        println!("Proceso Abrupto terminado por señal OS: {:?}", abrupt_status);
+
+        // Ahora iniciar un nuevo proceso de recuperación
+        let child_rec = Command::new(&exe_path)
+            .args(["auth::session_tests::tests::test_multiprocess_worker_entrypoint", "--exact", "--nocapture"])
+            .env("TEMPERA_MP_ROLE", "ROLE_RECOVERY")
+            .env("TEMPERA_MP_LOCAL_DIR", &local_dir_str)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("Fallo al spawnear Proceso de Recuperación");
+
+        let pid_rec = child_rec.id();
+        println!("Proceso de Recuperación iniciado con PID real: {}", pid_rec);
+        let rec_output = child_rec.wait_with_output().expect("Fallo al esperar Proceso de Recuperación");
+        let rec_stdout = String::from_utf8_lossy(&rec_output.stdout);
+        println!("Proceso de Recuperación stdout: {}", rec_stdout.trim());
+        assert!(rec_output.status.success(), "Proceso de Recuperación debe inicializar con éxito");
+        assert!(rec_stdout.contains("MP_STATUS:RECOVERY_DONE"));
+
+        // Comprobar en base de datos que la sesión de Proceso Abrupto quedó marcada como ORPHANED_UNEXPECTED_SHUTDOWN
+        {
+            let read_conn = Connection::open(&db_file).expect("Fallo al abrir DB");
+            read_conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;").unwrap();
+            let (is_revoked, reason): (i64, Option<String>) = read_conn.query_row(
+                "SELECT is_revoked, revoked_reason FROM user_sessions WHERE id = ?1",
+                rusqlite::params![session_id_abrupt],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap();
+            assert_eq!(is_revoked, 1, "La sesión huérfana debe haber sido revocada");
+            assert_eq!(reason.as_deref(), Some("ORPHANED_UNEXPECTED_SHUTDOWN"),
+                "El motivo de revocación debe ser ORPHANED_UNEXPECTED_SHUTDOWN");
+        }
+
+        // =====================================================================
+        // ESCENARIO H: Reinicios sucesivos son idempotentes
+        // =====================================================================
+        let audits_before: i64 = {
+            let read_conn = Connection::open(&db_file).expect("Fallo al abrir DB");
+            read_conn.query_row("SELECT COUNT(*) FROM audit_trail", [], |r| r.get(0)).unwrap()
+        };
+
+        let child_rec2 = Command::new(&exe_path)
+            .args(["auth::session_tests::tests::test_multiprocess_worker_entrypoint", "--exact", "--nocapture"])
+            .env("TEMPERA_MP_ROLE", "ROLE_RECOVERY_IDEMPOTENT")
+            .env("TEMPERA_MP_LOCAL_DIR", &local_dir_str)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("Fallo al spawnear Proceso Idempotente");
+
+        let rec2_output = child_rec2.wait_with_output().expect("Fallo al esperar Proceso Idempotente");
+        assert!(rec2_output.status.success(), "Reinicio sucesivo debe completar con éxito");
+
+        let audits_after: i64 = {
+            let read_conn = Connection::open(&db_file).expect("Fallo al abrir DB");
+            read_conn.query_row("SELECT COUNT(*) FROM audit_trail", [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(audits_after, audits_before,
+            "Reinicio idempotente no debe generar eventos duplicados en auditoría");
+
+        // Validar integridad criptográfica de la cadena de auditoría
+        {
+            let read_conn = Connection::open(&db_file).expect("Fallo al abrir DB");
+            read_conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;").unwrap();
+            let chain_report = validate_audit_chain(&read_conn).expect("Fallo al validar audit chain");
+            assert!(chain_report.is_valid, "La cadena criptográfica de auditoría debe ser íntegra");
+        }
+
+        // Limpieza del directorio temporal de prueba
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        println!("== FIN PRUEBA MULTIPROCESO A-H: TODOS LOS ESCENARIOS EXITOSOS ==");
+    }
+
+    // =========================================================================
     // PROMPT 03B.3A — PRUEBAS DETERMINISTAS DE CONCURRENCIA (Sección 5: A a D)
     // =========================================================================
 
@@ -1167,6 +1595,84 @@ mod tests {
     }
 
     // =========================================================================
+    // PROMPT 03B.3B — CARRERA DE CREACIÓN FRENTE A CUARENTENA CONCURRENTE (Sección 4)
+    // =========================================================================
+    #[test]
+    fn test_prompt_03b3b_creation_race_auth_then_quarantine_fails_closed() {
+        let (mut setup_conn, db_path) = create_temp_disk_session_db();
+
+        // 1. Verificar credenciales exitosamente
+        let auth_res = auth::verify_user_credentials(
+            &mut setup_conn,
+            "operador1",
+            &RawPassword::new("ClaveSegura123!"),
+        ).unwrap();
+
+        let auth_user = match auth_res {
+            auth::AuthenticationResult::Success(u) => u,
+            _ => panic!("Esperaba éxito en verificación de credenciales"),
+        };
+        drop(setup_conn);
+
+        use std::sync::mpsc::channel;
+        let (tx_to_mutator, rx_in_mutator) = channel();
+        let (tx_from_mutator, rx_in_creator) = channel();
+
+        let db_path_clone = db_path.clone();
+
+        // Hilo 2: Conexión SQLite independiente en WAL pone la cuenta en cuarentena
+        let mutator_handle = thread::spawn(move || {
+            let conn = Connection::open(&db_path_clone).unwrap();
+            conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;").unwrap();
+
+            rx_in_mutator.recv().unwrap();
+
+            conn.execute(
+                "INSERT INTO historical_unresolved_accounts (user_id, original_role_value, quarantine_reason)
+                 VALUES ('usr-op-001', 'operator', 'SUSPICIOUS_CONCURRENT_AUDIT')",
+                [],
+            ).unwrap();
+
+            tx_from_mutator.send(()).unwrap();
+        });
+
+        // Hilo 1: Intentar crear sesión tras pausar
+        let mut creator_conn = Connection::open(&db_path).unwrap();
+        creator_conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;").unwrap();
+
+        let pre_hook = || {
+            tx_to_mutator.send(()).unwrap();
+            rx_in_creator.recv().unwrap();
+        };
+
+        let create_res = create_session_with_coordination(
+            &mut creator_conn,
+            &auth_user,
+            None,
+            None,
+            None,
+            Some(&pre_hook),
+        );
+
+        mutator_handle.join().unwrap();
+
+        // 4. La operación DEBE RECHAZAR la creación con error de autorización
+        assert!(create_res.is_err(), "La creación de sesión debe fallar si la cuenta fue puesta en cuarentena");
+
+        // 5. No queda una sesión activa ni un registro parcialmente creado
+        let session_count: i64 = creator_conn
+            .query_row("SELECT COUNT(*) FROM user_sessions WHERE user_id = 'usr-op-001'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(session_count, 0, "No debe haberse insertado ninguna sesión para un usuario en cuarentena");
+
+        // 6. Verificar que la cadena de auditoría permanece íntegra y válida
+        let audit_report = validate_audit_chain(&creator_conn).unwrap();
+        assert!(audit_report.is_valid, "La cadena de auditoría debe ser íntegra y válida");
+
+        let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+    }
+
+    // =========================================================================
     // PROMPT 03B.3A — FRONTERAS EXACTAS DE EXPIRACIÓN (Sección 7)
     // =========================================================================
     #[test]
@@ -1314,5 +1820,112 @@ mod tests {
         // 3. Cadena de auditoría 100% válida
         let report = validate_audit_chain(&conn).unwrap();
         assert!(report.is_valid, "La cadena de auditoría debe ser íntegra");
+    }
+
+    // =========================================================================
+    // PROMPT 03B.3B — AUDITORÍA INTEGRAL DE NO EXPOSICIÓN DE TOKENS (Sección 3)
+    // =========================================================================
+    #[test]
+    fn test_prompt_03b3b_token_audit_lifecycle_and_non_exposure() {
+        let mut conn = create_test_session_db();
+
+        let user = AuthenticatedUser {
+            id: "usr-admin-001".into(),
+            username: "superadmin".into(),
+            full_name: "Administrador Principal".into(),
+            email: None,
+            role: "superadmin".into(),
+            must_change_password: false,
+        };
+
+        // 1. Creación de sesión
+        let session = create_session(&mut conn, &user, Some("AUDIT-HOST"), Some("audit-os-user")).unwrap();
+        let raw_token = session.token.as_str().to_string();
+        let token_hash = hash_session_token(&raw_token);
+
+        // A. Validar que SessionToken implementa Debug redacted
+        assert_eq!(format!("{:?}", session.token), "SessionToken([REDACTED])");
+
+        // B. Comprobar que en user_sessions física se almacena session_token_hash (64 hex chars), JAMÁS el token plano
+        let (stored_hash, count_raw): (String, i64) = conn.query_row(
+            "SELECT session_token_hash, (SELECT COUNT(*) FROM user_sessions WHERE id = ?1 AND (
+                user_id LIKE '%' || ?2 || '%' OR
+                client_machine_name LIKE '%' || ?2 || '%' OR
+                os_user_name LIKE '%' || ?2 || '%'
+            )) FROM user_sessions WHERE id = ?1",
+            rusqlite::params![session.session_id, raw_token],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+
+        assert_eq!(stored_hash, token_hash, "El hash almacenado debe ser el SHA-256 del token");
+        assert_eq!(stored_hash.len(), 64, "El hash SHA-256 debe tener exactamente 64 caracteres hexadecimales");
+        assert_ne!(stored_hash, raw_token, "El hash nunca debe coincidir con el token en texto claro");
+        assert_eq!(count_raw, 0, "El token en texto claro jamás debe figurar en ninguna columna de user_sessions");
+
+        // C. Validar sesión: comprobar que validate_session nunca expone el token ni su hash
+        let val_res = validate_session(&mut conn, &raw_token).unwrap();
+        match val_res {
+            SessionValidationResult::Valid { session_id, user: val_user, .. } => {
+                assert_eq!(session_id, session.session_id);
+                assert_eq!(val_user.id, "usr-admin-001");
+                // Comprobar que AuthenticatedUser no contiene campos de token ni hash
+                let user_json = serde_json::to_string(&val_user).unwrap();
+                assert!(!user_json.contains(&raw_token), "El modelo de usuario no debe contener el token");
+                assert!(!user_json.contains(&token_hash), "El modelo de usuario no debe contener el hash");
+            }
+            other => panic!("Esperaba sesión válida, se obtuvo: {:?}", other),
+        }
+
+        // D. Comprobar modelos DTO de IPC: ValidateSessionResponse, LogoutResponse, VerifyCredentialsResponse
+        use crate::auth::models::{ValidateSessionResponse, LogoutResponse, VerifyCredentialsResponse};
+        let val_dto = ValidateSessionResponse::valid(user.clone().into(), "2026-11-26T20:00:00Z".to_string(), "2026-11-26T12:15:00Z".to_string());
+        let val_dto_json = serde_json::to_string(&val_dto).unwrap();
+        assert!(!val_dto_json.contains(&raw_token));
+        assert!(!val_dto_json.contains(&token_hash));
+        assert!(!val_dto_json.contains("session_token"));
+
+        let logout_dto = LogoutResponse::success();
+        let logout_dto_json = serde_json::to_string(&logout_dto).unwrap();
+        assert!(logout_dto.success);
+        assert!(!logout_dto_json.contains(&raw_token));
+        assert!(!logout_dto_json.contains(&token_hash));
+
+        let verify_dto = VerifyCredentialsResponse::success(user.clone());
+        let verify_dto_json = serde_json::to_string(&verify_dto).unwrap();
+        assert!(!verify_dto_json.contains(&raw_token));
+        assert!(!verify_dto_json.contains(&token_hash));
+
+        // E. Revocar sesión (logout) y verificar auditoría exhaustiva
+        revoke_session(&mut conn, &raw_token, "MANUAL_LOGOUT").unwrap();
+
+        let mut stmt = conn.prepare("SELECT action, entity_id, previous_state_json, new_state_json, reason, client_context_json FROM audit_trail").unwrap();
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+            ))
+        }).unwrap();
+
+        for row in rows {
+            let (action, entity_id, prev, new_st, reason, ctx) = row.unwrap();
+            let all_text = format!("{} {} {} {} {} {}",
+                action,
+                entity_id,
+                prev.unwrap_or_default(),
+                new_st.unwrap_or_default(),
+                reason.unwrap_or_default(),
+                ctx.unwrap_or_default(),
+            );
+            assert!(!all_text.contains(&raw_token), "Fuga de token plano en audit_trail (acción: {})", action);
+            assert!(!all_text.contains(&token_hash), "Fuga de hash en audit_trail (acción: {})", action);
+        }
+
+        // F. Verificar cadena criptográfica de auditoría
+        let chain_report = validate_audit_chain(&conn).unwrap();
+        assert!(chain_report.is_valid, "La cadena de auditoría debe ser 100% íntegra y válida");
     }
 }
