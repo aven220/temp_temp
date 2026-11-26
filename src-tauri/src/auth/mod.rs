@@ -3,6 +3,7 @@ pub mod models;
 pub mod service;
 pub mod session;
 pub mod instance;
+pub mod rbac;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -30,6 +31,10 @@ pub use session::{
     IDLE_TIMEOUT_MINUTES, ABSOLUTE_TIMEOUT_HOURS,
 };
 pub use instance::{SingleInstanceLock, SingleInstanceError};
+pub use rbac::{
+    Role, PermissionDef, ScopeType, ScopeAssignment, TargetResource,
+    AuthorizedContext, authorize_action,
+};
 
 #[cfg(test)]
 pub use service::verify_user_credentials_with_coordination;

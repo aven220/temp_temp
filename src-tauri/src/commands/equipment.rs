@@ -1,10 +1,15 @@
 use tauri::State;
+use crate::auth::rbac::{authorize_action, TargetResource};
 use crate::db::DbState;
 use crate::models::{Area, Equipment, Thermometer};
 
 #[tauri::command]
-pub fn get_areas(db: State<DbState>) -> Result<Vec<Area>, String> {
-    db.with_read_conn(|conn| {
+pub fn get_areas(db: State<DbState>, session_token: Option<String>) -> Result<Vec<Area>, String> {
+    let token = session_token.ok_or_else(|| "Acceso denegado: Se requiere sesión autenticada.".to_string())?;
+
+    db.with_write_conn(|conn| {
+        authorize_action(conn, &token, "areas:read", None)?;
+
         let mut stmt = conn.prepare("SELECT id, name, code, description, is_active, created_at FROM areas ORDER BY name ASC")?;
 
         let rows = stmt.query_map([], |row| {
@@ -28,8 +33,17 @@ pub fn get_areas(db: State<DbState>) -> Result<Vec<Area>, String> {
 }
 
 #[tauri::command]
-pub fn get_equipment_by_area(db: State<DbState>, area_id: Option<String>) -> Result<Vec<Equipment>, String> {
-    db.with_read_conn(|conn| {
+pub fn get_equipment_by_area(
+    db: State<DbState>,
+    area_id: Option<String>,
+    session_token: Option<String>,
+) -> Result<Vec<Equipment>, String> {
+    let token = session_token.ok_or_else(|| "Acceso denegado: Se requiere sesión autenticada.".to_string())?;
+
+    db.with_write_conn(|conn| {
+        let target = area_id.as_ref().map(|aid| TargetResource::Area(aid.clone()));
+        authorize_action(conn, &token, "equipment:read", target.as_ref())?;
+
         let query = match area_id {
             Some(_) => {
                 "SELECT e.id, e.area_id, a.name, e.name, e.code, e.brand, e.model, e.serial_number, e.equipment_type, e.is_active, e.notes, e.created_at
@@ -81,8 +95,17 @@ fn map_equipment_row(row: &rusqlite::Row) -> rusqlite::Result<Equipment> {
 }
 
 #[tauri::command]
-pub fn get_thermometers(db: State<DbState>, equipment_id: Option<String>) -> Result<Vec<Thermometer>, String> {
-    db.with_read_conn(|conn| {
+pub fn get_thermometers(
+    db: State<DbState>,
+    equipment_id: Option<String>,
+    session_token: Option<String>,
+) -> Result<Vec<Thermometer>, String> {
+    let token = session_token.ok_or_else(|| "Acceso denegado: Se requiere sesión autenticada.".to_string())?;
+
+    db.with_write_conn(|conn| {
+        let target = equipment_id.as_ref().map(|eid| TargetResource::Equipment(eid.clone()));
+        authorize_action(conn, &token, "measurement_points:read", target.as_ref())?;
+
         let query = match equipment_id {
             Some(_) => {
                 "SELECT t.id, t.equipment_id, e.name, t.name, t.code, t.location_in_equipment,

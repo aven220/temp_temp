@@ -1,12 +1,17 @@
 use tauri::State;
 use std::path::Path;
+use crate::auth::rbac::authorize_action;
 use crate::db::{backup, DbState};
 use crate::models::{AuditLog, Incident, SystemStats};
 
 #[tauri::command]
-pub fn get_system_stats(db: State<DbState>) -> Result<SystemStats, String> {
+pub fn get_system_stats(db: State<DbState>, session_token: Option<String>) -> Result<SystemStats, String> {
+    let token = session_token.ok_or_else(|| "Acceso denegado: Se requiere sesión autenticada.".to_string())?;
+
     let (areas_count, equipment_count, thermometers_count, records_today_count, active_incidents_count, sqlite_version) =
-        db.with_read_conn(|conn| {
+        db.with_write_conn(|conn| {
+            authorize_action(conn, &token, "reports:read", None)?;
+
             let a_count: i64 = conn
                 .query_row("SELECT COUNT(1) FROM areas WHERE is_active = 1", [], |r| r.get(0))
                 .unwrap_or(0);
@@ -60,8 +65,16 @@ pub fn get_system_stats(db: State<DbState>) -> Result<SystemStats, String> {
 }
 
 #[tauri::command]
-pub fn get_recent_incidents(db: State<DbState>, limit: i64) -> Result<Vec<Incident>, String> {
-    db.with_read_conn(|conn| {
+pub fn get_recent_incidents(
+    db: State<DbState>,
+    limit: i64,
+    session_token: Option<String>,
+) -> Result<Vec<Incident>, String> {
+    let token = session_token.ok_or_else(|| "Acceso denegado: Se requiere sesión autenticada.".to_string())?;
+
+    db.with_write_conn(|conn| {
+        authorize_action(conn, &token, "incidents:read", None)?;
+
         let mut stmt = conn.prepare(
             "SELECT i.id, i.thermometer_id, t.name, i.severity, i.title, i.description,
                     i.detected_at, i.reported_by_user_id, i.status, i.corrective_action, i.resolved_at
@@ -97,8 +110,16 @@ pub fn get_recent_incidents(db: State<DbState>, limit: i64) -> Result<Vec<Incide
 }
 
 #[tauri::command]
-pub fn get_recent_audits(db: State<DbState>, limit: i64) -> Result<Vec<AuditLog>, String> {
-    db.with_read_conn(|conn| {
+pub fn get_recent_audits(
+    db: State<DbState>,
+    limit: i64,
+    session_token: Option<String>,
+) -> Result<Vec<AuditLog>, String> {
+    let token = session_token.ok_or_else(|| "Acceso denegado: Se requiere sesión autenticada.".to_string())?;
+
+    db.with_write_conn(|conn| {
+        authorize_action(conn, &token, "audit:read", None)?;
+
         let mut stmt = conn.prepare(
             "SELECT id, user_id, action, entity_type, entity_id, details, created_at
              FROM audit_logs
@@ -128,14 +149,33 @@ pub fn get_recent_audits(db: State<DbState>, limit: i64) -> Result<Vec<AuditLog>
 }
 
 #[tauri::command]
-pub fn trigger_backup(db: State<DbState>, user_id: Option<String>) -> Result<String, String> {
+pub fn trigger_backup(
+    db: State<DbState>,
+    user_id: Option<String>,
+    session_token: Option<String>,
+) -> Result<String, String> {
+    let token = session_token.ok_or_else(|| "Acceso denegado: Se requiere sesión autenticada.".to_string())?;
+
     db.with_write_conn(|conn| {
+        authorize_action(conn, &token, "backups:create", None)?;
         backup::create_sqlite_backup(conn, &db.backup_dir, user_id.as_deref(), "manual")
     })
     .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn check_backup_integrity(file_path: String) -> Result<bool, String> {
+pub fn check_backup_integrity(
+    db: State<DbState>,
+    file_path: String,
+    session_token: Option<String>,
+) -> Result<bool, String> {
+    let token = session_token.ok_or_else(|| "Acceso denegado: Se requiere sesión autenticada.".to_string())?;
+
+    db.with_write_conn(|conn| {
+        authorize_action(conn, &token, "backups:read", None)?;
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
+
     backup::verify_backup_integrity(Path::new(&file_path)).map_err(|e| e.to_string())
 }

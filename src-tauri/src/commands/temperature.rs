@@ -8,8 +8,15 @@ use crate::models::{NewRecordInput, TemperatureRecord};
 pub fn record_temperature(
     db: State<DbState>,
     input: NewRecordInput,
+    session_token: Option<String>,
 ) -> Result<TemperatureRecord, String> {
+    let token = session_token.ok_or_else(|| "Acceso denegado: Se requiere sesión autenticada.".to_string())?;
+
     db.with_write_conn(|conn| {
+        // Validación obligatoria de RBAC en backend con alcance sobre el punto de medición
+        let target = crate::auth::rbac::TargetResource::MeasurementPoint(input.thermometer_id.clone());
+        crate::auth::rbac::authorize_action(conn, &token, "measurements:create", Some(&target))?;
+
         // 1. Obtener configuración térmica individual del termómetro
         let (t_name, eq_name, min_crit, min_warn, max_warn, max_crit, offset): (
             String,
@@ -143,8 +150,14 @@ pub fn record_temperature(
 pub fn get_recent_records(
     db: State<DbState>,
     limit: i64,
+    session_token: Option<String>,
 ) -> Result<Vec<TemperatureRecord>, String> {
-    db.with_read_conn(|conn| {
+    let token = session_token.ok_or_else(|| "Acceso denegado: Se requiere sesión autenticada.".to_string())?;
+
+    db.with_write_conn(|conn| {
+        // Validación obligatoria de RBAC en backend
+        crate::auth::rbac::authorize_action(conn, &token, "measurements:read", None)?;
+
         let mut stmt = conn.prepare(
             "SELECT r.id, r.thermometer_id, t.name, e.name, r.schedule_id, r.user_id, u.full_name,
                     r.measured_temperature, r.calibration_applied, r.final_temperature,

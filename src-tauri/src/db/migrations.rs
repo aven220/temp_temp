@@ -5,6 +5,7 @@ use crate::error::{TemperaError, TemperaResult};
 const MIGRATION_001_SQL: &str = include_str!("../../migrations/001_initial_schema.sql");
 const MIGRATION_002_SQL: &str = include_str!("../../migrations/002_definitive_model.sql");
 const MIGRATION_003_SQL: &str = include_str!("../../migrations/003_auth_security_subsystem.sql");
+const MIGRATION_004_SQL: &str = include_str!("../../migrations/004_rbac_subsystem.sql");
 
 pub fn run_migrations(conn: &mut Connection) -> TemperaResult<()> {
     // 1. Asegurar tabla de control de versiones de esquema
@@ -71,6 +72,22 @@ pub fn run_migrations(conn: &mut Connection) -> TemperaResult<()> {
         log::info!("Aplicando migración de seguridad 003_auth_security_subsystem...");
         apply_migration_003(conn)?;
         log::info!("Migración 003 aplicada y verificada con éxito.");
+    }
+
+    // 5. Comprobar si migración 4 ya fue aplicada
+    let v4_applied: bool = conn
+        .query_row(
+            "SELECT COUNT(1) FROM schema_migrations WHERE version = 4",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|count| count > 0)
+        .unwrap_or(false);
+
+    if !v4_applied {
+        log::info!("Aplicando migración RBAC 004_rbac_subsystem...");
+        apply_migration_004(conn)?;
+        log::info!("Migración 004 aplicada y verificada con éxito.");
     }
 
     Ok(())
@@ -654,6 +671,135 @@ pub fn apply_migration_003(conn: &mut Connection) -> TemperaResult<()> {
     )?;
 
     // 9. Confirmación atómica
+    tx.commit()?;
+
+    Ok(())
+}
+
+pub fn apply_migration_004(conn: &mut Connection) -> TemperaResult<()> {
+    // 1. Validar que la migración 3 esté aplicada y la 4 no esté aplicada aún (idempotencia y orden)
+    let v3_applied: bool = conn
+        .query_row(
+            "SELECT COUNT(1) FROM schema_migrations WHERE version = 3",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|c| c > 0)
+        .unwrap_or(false);
+
+    if !v3_applied {
+        return Err(TemperaError::Migration(
+            "Fallo de precondición: La migración 003 debe estar aplicada antes de ejecutar la migración 004.".into(),
+        ));
+    }
+
+    let v4_applied: bool = conn
+        .query_row(
+            "SELECT COUNT(1) FROM schema_migrations WHERE version = 4",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|c| c > 0)
+        .unwrap_or(false);
+
+    if v4_applied {
+        return Err(TemperaError::Migration(
+            "La migración 004 ya ha sido aplicada previamente (idempotencia estricta).".into(),
+        ));
+    }
+
+    // 2. Ejecución atómica y transaccional
+    let tx = conn.transaction()?;
+
+    // 3. Crear las nuevas tablas e índices desde MIGRATION_004_SQL
+    // (permissions, roles, role_permissions, user_authorization_scopes, user_authorization_history)
+    tx.execute_batch(MIGRATION_004_SQL)?;
+
+    // 4. Incorporar columna authorization_version en users si no existe
+    if !column_exists_tx(&tx, "users", "authorization_version")? {
+        tx.execute(
+            "ALTER TABLE users ADD COLUMN authorization_version INTEGER NOT NULL DEFAULT 1;",
+            [],
+        )?;
+    }
+
+    // 5. Sembrar roles canónicos del sistema
+    let now_utc = chrono::Utc::now().to_rfc3339();
+    for role in crate::auth::rbac::catalog::Role::all() {
+        let desc = match role {
+            crate::auth::rbac::catalog::Role::Superadmin => "Control integral y global de la plataforma",
+            crate::auth::rbac::catalog::Role::Administrator => "Administración operativa de la organización en ámbitos autorizados",
+            crate::auth::rbac::catalog::Role::OperatorInCharge => "Registro y gestión operativa de mediciones en ámbitos asignados",
+            crate::auth::rbac::catalog::Role::Auditor => "Consulta y revisión forense de información (Solo Lectura)",
+        };
+        tx.execute(
+            "INSERT OR IGNORE INTO roles (name, description, hierarchy_level, is_system, created_at_utc)
+             VALUES (?1, ?2, ?3, 1, ?4)",
+            rusqlite::params![role.as_str(), desc, role.hierarchy_rank(), now_utc],
+        )?;
+    }
+
+    // 6. Sembrar catálogo de permisos tipados
+    for perm in crate::auth::rbac::catalog::PERMISSIONS_CATALOG {
+        tx.execute(
+            "INSERT OR IGNORE INTO permissions (id, domain, resource, action, description, is_active, created_at_utc)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
+            rusqlite::params![perm.id, perm.domain, perm.resource, perm.action, perm.description, now_utc],
+        )?;
+    }
+
+    // 7. Sembrar matriz de autorización (role_permissions)
+    for role in crate::auth::rbac::catalog::Role::all() {
+        let default_perms = crate::auth::rbac::catalog::get_default_permissions_for_role(*role);
+        for perm_id in default_perms {
+            tx.execute(
+                "INSERT OR IGNORE INTO role_permissions (role_name, permission_id, granted_at_utc)
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![role.as_str(), perm_id, now_utc],
+            )?;
+        }
+    }
+
+    // 8. Asignar alcance GLOBAL inicial a los superadmins existentes
+    let superadmin_ids: Vec<String> = {
+        let mut stmt = tx.prepare("SELECT id FROM users WHERE role IN ('superadmin', 'SUPERADMIN')")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    for sa_id in superadmin_ids {
+        let scope_id = format!("scp-global-{}", sa_id);
+        tx.execute(
+            "INSERT OR IGNORE INTO user_authorization_scopes (
+                id, user_id, scope_type, is_active, assigned_by_user_id, assigned_at_utc
+             ) VALUES (?1, ?2, 'GLOBAL', 1, ?2, ?3)",
+            rusqlite::params![scope_id, sa_id, now_utc],
+        )?;
+    }
+
+    // 9. Verificación de integridad SQLite y claves foráneas dentro de la transacción
+    let fk_violations: i64 = tx.query_row("PRAGMA foreign_key_check", [], |_| Ok(1)).unwrap_or(0);
+    if fk_violations > 0 {
+        return Err(TemperaError::Migration(
+            "Fallo crítico: Violación de claves foráneas detectada durante migración 004".into(),
+        ));
+    }
+
+    let integrity_check: String = tx.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    if integrity_check != "ok" {
+        return Err(TemperaError::Migration(format!(
+            "Fallo de integridad SQLite tras migración 004: {}",
+            integrity_check
+        )));
+    }
+
+    // 10. Registrar versión 4 aplicada formalmente
+    tx.execute(
+        "INSERT INTO schema_migrations (version, name, checksum) VALUES (?1, ?2, ?3)",
+        (4, "004_rbac_subsystem", "rbac_v4_sha256"),
+    )?;
+
+    // 11. Confirmación atómica
     tx.commit()?;
 
     Ok(())
