@@ -139,6 +139,8 @@ pub fn run() {
             commands::rbac::assign_user_scope,
             commands::rbac::revoke_user_scope,
             commands::rbac::get_authorization_history,
+            commands::rbac::revoke_user_role,
+            commands::rbac::update_role_permissions,
         ])
         .run(tauri::generate_context!())
         .expect("Error al ejecutar la aplicación TEMPERA");

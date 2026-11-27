@@ -156,39 +156,58 @@ pub fn get_recent_records(
 
     db.with_write_conn(|conn| {
         // Validación obligatoria de RBAC en backend
-        crate::auth::rbac::authorize_action(conn, &token, "measurements:read", None)?;
+        let auth_ctx = crate::auth::rbac::authorize_action(conn, &token, "measurements:read", None)?;
 
-        let mut stmt = conn.prepare(
-            "SELECT r.id, r.thermometer_id, t.name, e.name, r.schedule_id, r.user_id, u.full_name,
+        let query = "
+            SELECT r.id, r.thermometer_id, t.name, e.name, r.schedule_id, r.user_id, u.full_name,
                     r.measured_temperature, r.calibration_applied, r.final_temperature,
                     r.status, r.recorded_at, r.measurement_type, r.notes
-             FROM temperature_records r
-             JOIN thermometers t ON r.thermometer_id = t.id
-             JOIN equipment e ON t.equipment_id = e.id
-             JOIN users u ON r.user_id = u.id
-             WHERE r.is_deleted = 0
-             ORDER BY r.recorded_at DESC
-             LIMIT ?1",
-        )?;
+            FROM temperature_records r
+            JOIN thermometers t ON r.thermometer_id = t.id
+            JOIN equipment e ON t.equipment_id = e.id
+            JOIN users u ON r.user_id = u.id
+            LEFT JOIN equipment_location_history loc ON loc.equipment_id = e.id
+              AND loc.assigned_from_utc <= r.recorded_at
+              AND (loc.assigned_to_utc IS NULL OR loc.assigned_to_utc > r.recorded_at)
+            LEFT JOIN areas loc_a ON loc.area_id = loc_a.id
+            WHERE r.is_deleted = 0
+              AND (?1 = 1 OR EXISTS (
+                  SELECT 1 FROM user_authorization_scopes s
+                  WHERE s.user_id = ?2
+                    AND s.is_active = 1
+                    AND (
+                        s.scope_type = 'GLOBAL'
+                        OR (s.scope_type = 'FACILITY' AND s.facility_id = COALESCE(loc_a.facility_id, e.facility_id))
+                        OR (s.scope_type = 'AREA' AND s.area_id = COALESCE(loc.area_id, e.area_id))
+                        OR (s.scope_type = 'EQUIPMENT' AND s.equipment_id = e.id)
+                        OR (s.scope_type = 'POINT' AND s.measurement_point_id = t.id)
+                    )
+              ))
+            ORDER BY r.recorded_at DESC
+            LIMIT ?3";
 
-        let rows = stmt.query_map([limit], |row| {
-            Ok(TemperatureRecord {
-                id: row.get(0)?,
-                thermometer_id: row.get(1)?,
-                thermometer_name: row.get(2)?,
-                equipment_name: row.get(3)?,
-                schedule_id: row.get(4)?,
-                user_id: row.get(5)?,
-                user_name: row.get(6)?,
-                measured_temperature: row.get(7)?,
-                calibration_applied: row.get(8)?,
-                final_temperature: row.get(9)?,
-                status: row.get(10)?,
-                recorded_at: row.get(11)?,
-                measurement_type: row.get(12)?,
-                notes: row.get(13)?,
-            })
-        })?;
+        let mut stmt = conn.prepare(query)?;
+        let rows = stmt.query_map(
+            rusqlite::params![auth_ctx.is_global() as i64, auth_ctx.user_id, limit],
+            |row| {
+                Ok(TemperatureRecord {
+                    id: row.get(0)?,
+                    thermometer_id: row.get(1)?,
+                    thermometer_name: row.get(2)?,
+                    equipment_name: row.get(3)?,
+                    schedule_id: row.get(4)?,
+                    user_id: row.get(5)?,
+                    user_name: row.get(6)?,
+                    measured_temperature: row.get(7)?,
+                    calibration_applied: row.get(8)?,
+                    final_temperature: row.get(9)?,
+                    status: row.get(10)?,
+                    recorded_at: row.get(11)?,
+                    measurement_type: row.get(12)?,
+                    notes: row.get(13)?,
+                })
+            },
+        )?;
 
         let mut result = Vec::new();
         for row in rows {

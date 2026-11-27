@@ -205,3 +205,37 @@ pub fn get_authorization_history(
     })
     .map_err(|e| e.to_string())
 }
+
+/// Revoca el rol asignado a un usuario objetivo (estableciéndolo en NONE), invalidando sus sesiones.
+/// Permiso requerido: `roles:assign`.
+#[tauri::command]
+pub fn revoke_user_role(
+    db: State<DbState>,
+    target_user_id: String,
+    reason: String,
+    session_token: String,
+) -> Result<(), String> {
+    db.with_write_conn(|conn| {
+        let auth_ctx = rbac::authorize_action(conn, &session_token, "roles:assign", None)?;
+        rbac::revoke_user_role(conn, &auth_ctx.user_id, &target_user_id, &reason)
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// Actualiza atómicamente la matriz de permisos asignada a un rol institucional.
+/// Exclusivo de SUPERADMIN.
+/// Permiso requerido: `permissions:assign`.
+#[tauri::command]
+pub fn update_role_permissions(
+    db: State<DbState>,
+    role_name: String,
+    permissions: Vec<String>,
+    reason: String,
+    session_token: String,
+) -> Result<(), String> {
+    db.with_write_conn(|conn| {
+        let auth_ctx = rbac::authorize_action(conn, &session_token, "permissions:assign", None)?;
+        rbac::update_role_permissions(conn, &auth_ctx.user_id, &role_name, &permissions, &reason)
+    })
+    .map_err(|e| e.to_string())
+}

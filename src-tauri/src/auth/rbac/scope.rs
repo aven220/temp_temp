@@ -320,13 +320,16 @@ pub fn resolve_target_hierarchy(
         }
 
         TargetResource::HistoricalReading { reading_id, timestamp_utc } => {
-            // Sección 9: Para registros históricos:
-            // 1. Identificar la ubicación que tenía el registro cuando se generó.
-            // 2. Resolver la relación histórica correspondiente.
-            // 3. Comprobar que conserve información suficiente.
+            // Sección 9 & 10: Para registros históricos:
+            // 1. Identificar el punto de medición del registro cuando se generó.
+            // 2. Resolver la ubicación organizacional histórica del equipo en ese timestamp.
+            // 3. Si la información histórica es insuficiente, denegar por defecto (no inferir).
             let pt_id: String = conn
                 .query_row(
-                    "SELECT measurement_point_id FROM measurement_readings WHERE id = ?1",
+                    "SELECT thermometer_id FROM temperature_records WHERE id = ?1
+                     UNION ALL
+                     SELECT measurement_point_id FROM measurement_readings WHERE id = ?1
+                     LIMIT 1",
                     [reading_id],
                     |r| r.get(0),
                 )
@@ -337,21 +340,28 @@ pub fn resolve_target_hierarchy(
                     other => TemperaError::Database(other),
                 })?;
 
-            // Obtener el equipo al que pertenecía el punto
+            // Obtener el equipo al que pertenecía el punto (desde measurement_points o thermometers)
             let eq_id: String = conn
                 .query_row(
-                    "SELECT equipment_id FROM measurement_points WHERE id = ?1",
+                    "SELECT equipment_id FROM measurement_points WHERE id = ?1
+                     UNION ALL
+                     SELECT equipment_id FROM thermometers WHERE id = ?1
+                     LIMIT 1",
                     [&pt_id],
                     |r| r.get(0),
                 )
                 .map_err(|_| TemperaError::Unauthorized("Inconsistencia en punto histórico".into()))?;
 
-            // Buscar en equipment_location_history si existía una reubicación que cubriera timestamp_utc
+            // Buscar en equipment_location_history la asignación exacta que cubría timestamp_utc
             let historical_loc: Option<(String, String)> = conn
                 .query_row(
-                    "SELECT facility_id, area_id FROM equipment_location_history
-                     WHERE equipment_id = ?1 AND moved_at_utc <= ?2
-                     ORDER BY moved_at_utc DESC LIMIT 1",
+                    "SELECT a.facility_id, loc.area_id
+                     FROM equipment_location_history loc
+                     JOIN areas a ON loc.area_id = a.id
+                     WHERE loc.equipment_id = ?1
+                       AND loc.assigned_from_utc <= ?2
+                       AND (loc.assigned_to_utc IS NULL OR loc.assigned_to_utc > ?2)
+                     ORDER BY loc.assigned_from_utc DESC LIMIT 1",
                     rusqlite::params![eq_id, timestamp_utc],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
@@ -360,17 +370,20 @@ pub fn resolve_target_hierarchy(
             let (fac_id, area_id) = match historical_loc {
                 Some((f, a)) => (f, a),
                 None => {
-                    // Si no hubo reubicación previa, utilizar la ubicación original del equipo
-                    let (f, a): (String, String) = conn
-                        .query_row(
-                            "SELECT facility_id, area_id FROM equipment WHERE id = ?1",
-                            [&eq_id],
-                            |r| Ok((r.get(0)?, r.get(1)?)),
-                        )
-                        .map_err(|_| TemperaError::Unauthorized("No se pudo resolver la ubicación histórica del equipo".into()))?;
-                    (f, a)
+                    // Si no existe registro histórico de ubicación que cubra la fecha, denegar por defecto (Sección 10)
+                    return Err(TemperaError::Unauthorized(
+                        "Información histórica insuficiente para verificar la ubicación del equipo en la fecha solicitada".into(),
+                    ));
                 }
             };
+
+            // Validar que la sede histórica exista y esté activa
+            let fac_active: Option<i64> = conn
+                .query_row("SELECT is_active FROM facilities WHERE id = ?1", [&fac_id], |r| r.get(0))
+                .ok();
+            if fac_active != Some(1) {
+                return Err(TemperaError::Unauthorized("Sede histórica inactiva o no encontrada".into()));
+            }
 
             Ok(ResolvedHierarchy {
                 facility_id: Some(fac_id),

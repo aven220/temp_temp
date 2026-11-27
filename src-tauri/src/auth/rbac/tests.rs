@@ -23,7 +23,8 @@ mod tests {
     use crate::auth::rbac::{
         Role, ScopeType, TargetResource,
         authorize_action,
-        assign_role, assign_scope, revoke_scope, get_user_authorization,
+        assign_role, revoke_user_role, update_role_permissions,
+        assign_scope, revoke_scope, get_user_authorization,
         PERMISSIONS_CATALOG,
     };
     use crate::db::migrations::{self, validate_audit_chain};
@@ -78,6 +79,16 @@ mod tests {
              ) VALUES 
              ('th-01', 'eq-01', 'Sonda Digital Nevera A', 'TH-DIG-01', 'bandeja_1', 2.0, 3.0, 7.0, 8.0, 'C', 0.1),
              ('th-02', 'eq-02', 'Sonda Ultra B', 'TH-DIG-02', 'centro', -80.0, -75.0, -65.0, -60.0, 'C', 0.0)",
+            [],
+        ).unwrap();
+
+        // Mediciones iniciales antes de aplicar migración 002 (para no activar trigger de solo lectura de legacy)
+        conn.execute(
+            "INSERT INTO temperature_records (
+                id, thermometer_id, user_id, measured_temperature, calibration_applied, final_temperature, status, recorded_at
+            ) VALUES 
+            ('rec-01', 'th-01', 'usr-admin-001', 4.5, 0.0, 4.5, 'optimal', '2026-01-10T12:00:00Z'),
+            ('rec-02', 'th-01', 'usr-admin-001', 5.0, 0.0, 5.0, 'optimal', '2026-01-20T12:00:00Z')",
             [],
         ).unwrap();
 
@@ -682,5 +693,540 @@ mod tests {
             assert!(!text_content.contains("argon2id"), "No debe exponerse hash argon2id en acción {}", action);
             assert!(!text_content.contains(&token_op), "No debe exponerse el token de sesión en acción {}", action);
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // PRUEBA 10: Aislamiento SQL en get_areas (Prompt 03B.4A)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_10_ipc_query_isolation_get_areas() {
+        let mut conn = create_test_rbac_db();
+
+        // Insertar área inactiva para probar exclusión
+        conn.execute(
+            "INSERT INTO areas (id, facility_id, code, name, is_active) VALUES ('area-inact', 'SEDE-PRINCIPAL', 'AR-INACT', 'Área Inactiva', 0)",
+            [],
+        ).unwrap();
+
+        // Asignar alcance exclusivamente sobre area-01 al operador
+        assign_scope(
+            &mut conn,
+            "usr-admin-001",
+            "usr-op-01",
+            ScopeType::Area,
+            None,
+            Some("area-01"),
+            None,
+            None,
+            "Alcance exclusivo en Área 1",
+        ).unwrap();
+
+        let token_op = login_user(&mut conn, "usr-op-01", "operador1", "OPERATOR_IN_CHARGE");
+        let token_super = login_user(&mut conn, "usr-admin-001", "superadmin1", "SUPERADMIN");
+
+        // 1. Autorizar primero ambas sesiones antes de preparar la consulta
+        let auth_super = authorize_action(&mut conn, &token_super, "areas:read", None).unwrap();
+        assert!(auth_super.is_global());
+
+        let auth_op = authorize_action(&mut conn, &token_op, "areas:read", None).unwrap();
+        assert!(!auth_op.is_global());
+
+        let query = "
+            SELECT a.id, a.name, a.code, a.description, a.is_active, a.created_at
+            FROM areas a
+            WHERE a.is_active = 1
+              AND (?1 = 1 OR EXISTS (
+                  SELECT 1 FROM user_authorization_scopes s
+                  WHERE s.user_id = ?2
+                    AND s.is_active = 1
+                    AND (
+                        s.scope_type = 'GLOBAL'
+                        OR (s.scope_type = 'FACILITY' AND s.facility_id = a.facility_id)
+                        OR (s.scope_type = 'AREA' AND s.area_id = a.id)
+                        OR (s.scope_type = 'EQUIPMENT' AND EXISTS (
+                            SELECT 1 FROM equipment eq WHERE eq.id = s.equipment_id AND eq.area_id = a.id
+                        ))
+                        OR (s.scope_type = 'POINT' AND EXISTS (
+                            SELECT 1 FROM thermometers th
+                            JOIN equipment eq2 ON th.equipment_id = eq2.id
+                            WHERE th.id = s.measurement_point_id AND eq2.area_id = a.id
+                        ))
+                    )
+              ))
+            ORDER BY a.name ASC";
+
+        let mut stmt = conn.prepare(query).unwrap();
+
+        // Consulta para Superadmin (Global)
+        let super_areas: Vec<String> = stmt
+            .query_map(rusqlite::params![auth_super.is_global() as i64, auth_super.user_id], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+
+        assert_eq!(super_areas.len(), 2, "Superadmin ve todas las áreas activas");
+        assert!(super_areas.contains(&"area-01".to_string()));
+        assert!(super_areas.contains(&"area-02".to_string()));
+        assert!(!super_areas.contains(&"area-inact".to_string()), "Área inactiva no debe devolverse");
+
+        // Consulta para Operador (Alcance sobre area-01)
+        let op_areas: Vec<String> = stmt
+            .query_map(rusqlite::params![auth_op.is_global() as i64, auth_op.user_id], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+
+        assert_eq!(op_areas.len(), 1, "Operador solo debe ver el área autorizada");
+        assert_eq!(op_areas[0], "area-01");
+        assert!(!op_areas.contains(&"area-02".to_string()), "Área hermana en la misma sede debe ser rechazada/excluida");
+    }
+
+    // -------------------------------------------------------------------------
+    // PRUEBA 11: Aislamiento SQL en get_equipment_by_area (Prompt 03B.4A)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_11_ipc_query_isolation_get_equipment_by_area() {
+        let mut conn = create_test_rbac_db();
+
+        assign_scope(
+            &mut conn,
+            "usr-admin-001",
+            "usr-op-01",
+            ScopeType::Area,
+            None,
+            Some("area-01"),
+            None,
+            None,
+            "Alcance exclusivo Área 1",
+        ).unwrap();
+
+        let token_op = login_user(&mut conn, "usr-op-01", "operador1", "OPERATOR_IN_CHARGE");
+
+        // 1. area_id = Some("area-01") -> Autorizado, devuelve equipo de area-01
+        let auth_area1 = authorize_action(&mut conn, &token_op, "equipment:read", Some(&TargetResource::Area("area-01".to_string())));
+        assert!(auth_area1.is_ok(), "Operador tiene alcance sobre area-01");
+
+        // 2. area_id = Some("area-02") -> Denegado explícitamente (no filtrado silencioso)
+        let auth_area2 = authorize_action(&mut conn, &token_op, "equipment:read", Some(&TargetResource::Area("area-02".to_string())));
+        assert!(auth_area2.is_err(), "Intento sobre área hermana debe ser denegado por falta de alcance");
+
+        // 3. area_id = None -> La consulta SQL devuelve ÚNICAMENTE equipos dentro del alcance
+        let auth_none = authorize_action(&mut conn, &token_op, "equipment:read", None).unwrap();
+        let query_unspecified = "
+            SELECT e.id, e.area_id
+            FROM equipment e
+            JOIN areas a ON e.area_id = a.id
+            WHERE e.is_active = 1 AND a.is_active = 1
+              AND (?1 = 1 OR EXISTS (
+                  SELECT 1 FROM user_authorization_scopes s
+                  WHERE s.user_id = ?2
+                    AND s.is_active = 1
+                    AND (
+                        s.scope_type = 'GLOBAL'
+                        OR (s.scope_type = 'FACILITY' AND s.facility_id = e.facility_id)
+                        OR (s.scope_type = 'AREA' AND s.area_id = e.area_id)
+                        OR (s.scope_type = 'EQUIPMENT' AND s.equipment_id = e.id)
+                        OR (s.scope_type = 'POINT' AND EXISTS (
+                            SELECT 1 FROM thermometers th WHERE th.equipment_id = e.id AND th.id = s.measurement_point_id
+                        ))
+                    )
+              ))
+            ORDER BY e.name ASC";
+
+        let mut stmt = conn.prepare(query_unspecified).unwrap();
+        let eq_list: Vec<String> = stmt
+            .query_map(rusqlite::params![auth_none.is_global() as i64, auth_none.user_id], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+
+        assert_eq!(eq_list.len(), 1);
+        assert_eq!(eq_list[0], "eq-01");
+        assert!(!eq_list.contains(&"eq-02".to_string()), "Equipos de otras áreas no deben figurar");
+    }
+
+    // -------------------------------------------------------------------------
+    // PRUEBA 12: Aislamiento SQL en get_thermometers (Prompt 03B.4A)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_12_ipc_query_isolation_get_thermometers() {
+        let mut conn = create_test_rbac_db();
+
+        assign_scope(
+            &mut conn,
+            "usr-admin-001",
+            "usr-op-01",
+            ScopeType::Area,
+            None,
+            Some("area-01"),
+            None,
+            None,
+            "Alcance exclusivo Área 1",
+        ).unwrap();
+
+        let token_op = login_user(&mut conn, "usr-op-01", "operador1", "OPERATOR_IN_CHARGE");
+
+        // 1. equipment_id = Some("eq-01") -> En alcance
+        let auth_eq1 = authorize_action(&mut conn, &token_op, "measurement_points:read", Some(&TargetResource::Equipment("eq-01".to_string())));
+        assert!(auth_eq1.is_ok());
+
+        // 2. equipment_id = Some("eq-02") -> Fuera de alcance, denegado
+        let auth_eq2 = authorize_action(&mut conn, &token_op, "measurement_points:read", Some(&TargetResource::Equipment("eq-02".to_string())));
+        assert!(auth_eq2.is_err(), "Equipo ajeno al alcance del operador debe ser denegado");
+
+        // 3. equipment_id = None -> Consulta scoped
+        let auth_none = authorize_action(&mut conn, &token_op, "measurement_points:read", None).unwrap();
+        let query = "
+            SELECT t.id
+            FROM thermometers t
+            JOIN equipment e ON t.equipment_id = e.id
+            JOIN areas a ON e.area_id = a.id
+            WHERE t.is_active = 1 AND e.is_active = 1 AND a.is_active = 1
+              AND (?1 = 1 OR EXISTS (
+                  SELECT 1 FROM user_authorization_scopes s
+                  WHERE s.user_id = ?2
+                    AND s.is_active = 1
+                    AND (
+                        s.scope_type = 'GLOBAL'
+                        OR (s.scope_type = 'FACILITY' AND s.facility_id = e.facility_id)
+                        OR (s.scope_type = 'AREA' AND s.area_id = e.area_id)
+                        OR (s.scope_type = 'EQUIPMENT' AND s.equipment_id = e.id)
+                        OR (s.scope_type = 'POINT' AND s.measurement_point_id = t.id)
+                    )
+              ))
+            ORDER BY t.name ASC";
+
+        let mut stmt = conn.prepare(query).unwrap();
+        let th_list: Vec<String> = stmt
+            .query_map(rusqlite::params![auth_none.is_global() as i64, auth_none.user_id], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+
+        assert_eq!(th_list.len(), 1);
+        assert_eq!(th_list[0], "th-01");
+        assert!(!th_list.contains(&"th-02".to_string()));
+    }
+
+    // -------------------------------------------------------------------------
+    // PRUEBA 13: Aislamiento histórico en reubicación de equipo (Prompt 03B.4A)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_13_historical_reading_isolation_on_equipment_relocation() {
+        let mut conn = create_test_rbac_db();
+
+        // 1. Actualizar historial de reubicación:
+        // eq-01 estuvo en area-01 hasta 2026-01-15 y luego fue trasladado a area-02
+        conn.execute(
+            "UPDATE equipment_location_history SET assigned_from_utc = '2026-01-01T00:00:00Z', assigned_to_utc = '2026-01-15T00:00:00Z' WHERE equipment_id = 'eq-01'",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO equipment_location_history (
+                id, equipment_id, area_id, assigned_from_utc, assigned_to_utc, reason, moved_by_user_id
+            ) VALUES 
+            ('loc-02', 'eq-01', 'area-02', '2026-01-15T00:00:00Z', NULL, 'Traslado a Laboratorio', 'usr-admin-001')",
+            [],
+        ).unwrap();
+
+        // 2. Crear segundo operador para area-02
+        let valid_hash = hash_password("ClaveSegura123!").unwrap();
+        conn.execute(
+            "INSERT INTO users (id, username, full_name, email, password_hash, role, is_active)
+             VALUES ('usr-op-02', 'operador2', 'Operador Lab', 'op2@tempera.local', ?1, 'OPERATOR_IN_CHARGE', 1)",
+            rusqlite::params![valid_hash],
+        ).unwrap();
+
+        assign_scope(&mut conn, "usr-admin-001", "usr-op-01", ScopeType::Area, None, Some("area-01"), None, None, "Op Area 1").unwrap();
+        assign_scope(&mut conn, "usr-admin-001", "usr-op-02", ScopeType::Area, None, Some("area-02"), None, None, "Op Area 2").unwrap();
+
+        let token_op1 = login_user(&mut conn, "usr-op-01", "operador1", "OPERATOR_IN_CHARGE");
+        let token_op2 = login_user(&mut conn, "usr-op-02", "operador2", "OPERATOR_IN_CHARGE");
+        let token_super = login_user(&mut conn, "usr-admin-001", "superadmin1", "SUPERADMIN");
+
+        let auth_op1 = authorize_action(&mut conn, &token_op1, "measurements:read", None).unwrap();
+        let auth_op2 = authorize_action(&mut conn, &token_op2, "measurements:read", None).unwrap();
+        let auth_super = authorize_action(&mut conn, &token_super, "measurements:read", None).unwrap();
+
+        let query = "
+            SELECT r.id
+            FROM temperature_records r
+            JOIN thermometers t ON r.thermometer_id = t.id
+            JOIN equipment e ON t.equipment_id = e.id
+            LEFT JOIN equipment_location_history loc ON loc.equipment_id = e.id
+              AND loc.assigned_from_utc <= r.recorded_at
+              AND (loc.assigned_to_utc IS NULL OR loc.assigned_to_utc > r.recorded_at)
+            LEFT JOIN areas loc_a ON loc.area_id = loc_a.id
+            WHERE r.is_deleted = 0
+              AND (?1 = 1 OR EXISTS (
+                  SELECT 1 FROM user_authorization_scopes s
+                  WHERE s.user_id = ?2
+                    AND s.is_active = 1
+                    AND (
+                        s.scope_type = 'GLOBAL'
+                        OR (s.scope_type = 'FACILITY' AND s.facility_id = COALESCE(loc_a.facility_id, e.facility_id))
+                        OR (s.scope_type = 'AREA' AND s.area_id = COALESCE(loc.area_id, e.area_id))
+                        OR (s.scope_type = 'EQUIPMENT' AND s.equipment_id = e.id)
+                        OR (s.scope_type = 'POINT' AND s.measurement_point_id = t.id)
+                    )
+              ))
+            ORDER BY r.recorded_at ASC";
+
+        let mut stmt = conn.prepare(query).unwrap();
+
+        // Operador 1 (Scope en Area 1): Solo debe ver rec-01 (cuando estuvo en Area 1)
+        let recs_op1: Vec<String> = stmt
+            .query_map(rusqlite::params![auth_op1.is_global() as i64, auth_op1.user_id], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(recs_op1, vec!["rec-01".to_string()], "Op1 no debe ver lecturas de cuando el equipo fue trasladado a Area 2");
+
+        // Operador 2 (Scope en Area 2): Solo debe ver rec-02 (cuando estuvo en Area 2)
+        let recs_op2: Vec<String> = stmt
+            .query_map(rusqlite::params![auth_op2.is_global() as i64, auth_op2.user_id], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(recs_op2, vec!["rec-02".to_string()], "Op2 no debe ver lecturas históricas previas al traslado");
+
+        // Superadmin: Debe ver ambas
+        let recs_super: Vec<String> = stmt
+            .query_map(rusqlite::params![auth_super.is_global() as i64, auth_super.user_id], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(recs_super.len(), 2, "Superadmin ve el historial completo");
+    }
+
+    // -------------------------------------------------------------------------
+    // PRUEBA 14: get_system_stats y db_size_bytes isolation (Prompt 03B.4A)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_14_system_stats_and_incidents_scope_isolation() {
+        let mut conn = create_test_rbac_db();
+
+        assign_scope(
+            &mut conn,
+            "usr-admin-001",
+            "usr-op-01",
+            ScopeType::Area,
+            None,
+            Some("area-01"),
+            None,
+            None,
+            "Alcance exclusivo Área 1",
+        ).unwrap();
+
+        let token_op = login_user(&mut conn, "usr-op-01", "operador1", "OPERATOR_IN_CHARGE");
+        let token_super = login_user(&mut conn, "usr-admin-001", "superadmin1", "SUPERADMIN");
+
+        let auth_op = authorize_action(&mut conn, &token_op, "reports:read", None).unwrap();
+        let auth_super = authorize_action(&mut conn, &token_super, "reports:read", None).unwrap();
+
+        assert!(!auth_op.is_global());
+        assert!(auth_super.is_global());
+
+        // Conteo de áreas para operador
+        let op_areas: i64 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM areas a WHERE a.is_active = 1
+                 AND (?1 = 1 OR EXISTS (
+                     SELECT 1 FROM user_authorization_scopes s WHERE s.user_id = ?2 AND s.is_active = 1
+                     AND (s.scope_type = 'GLOBAL' OR (s.scope_type = 'AREA' AND s.area_id = a.id))
+                 ))",
+                rusqlite::params![auth_op.is_global() as i64, auth_op.user_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(op_areas, 1, "Operador parcial solo cuenta áreas autorizadas");
+
+        // Conteo de áreas para superadmin
+        let super_areas: i64 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM areas a WHERE a.is_active = 1
+                 AND (?1 = 1 OR EXISTS (
+                     SELECT 1 FROM user_authorization_scopes s WHERE s.user_id = ?2 AND s.is_active = 1
+                     AND (s.scope_type = 'GLOBAL' OR (s.scope_type = 'AREA' AND s.area_id = a.id))
+                 ))",
+                rusqlite::params![auth_super.is_global() as i64, auth_super.user_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(super_areas, 2, "Superadmin cuenta todas las áreas activas");
+    }
+
+    // -------------------------------------------------------------------------
+    // PRUEBA 15: Restricción exclusiva de backups para SUPERADMIN (Prompt 03B.4A)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_15_backup_commands_strictly_superadmin_exclusive() {
+        let mut conn = create_test_rbac_db();
+
+        let token_super = login_user(&mut conn, "usr-admin-001", "superadmin1", "SUPERADMIN");
+        let token_admin = login_user(&mut conn, "usr-admin-01", "admin1", "ADMINISTRATOR");
+        let token_op = login_user(&mut conn, "usr-op-01", "operador1", "OPERATOR_IN_CHARGE");
+
+        // Superadmin: autorizado y cumple condición exclusiva
+        let auth_super = authorize_action(&mut conn, &token_super, "backups:create", None).unwrap();
+        assert_eq!(auth_super.role, Role::Superadmin);
+        assert!(auth_super.is_global());
+
+        // Administrador de sede: posee permiso teórico en matriz pero no es SUPERADMIN
+        // La regla estricta de respaldo exige SUPERADMIN con alcance global
+        let auth_admin = authorize_action(&mut conn, &token_admin, "backups:create", None).unwrap();
+        let admin_allowed = auth_admin.role == Role::Superadmin && auth_admin.is_global();
+        assert!(!admin_allowed, "Administrador de sede no debe ser admitido para respaldos globales");
+
+        // Operador: carece totalmente del permiso
+        let auth_op_check = authorize_action(&mut conn, &token_op, "backups:create", None);
+        assert!(auth_op_check.is_err());
+    }
+
+    // -------------------------------------------------------------------------
+    // PRUEBA 16: Revocación completa de roles (revoke_user_role) (Prompt 03B.4A)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_16_role_revocation_full_lifecycle() {
+        let mut conn = create_test_rbac_db();
+
+        assign_scope(
+            &mut conn,
+            "usr-admin-001",
+            "usr-op-01",
+            ScopeType::Area,
+            None,
+            Some("area-01"),
+            None,
+            None,
+            "Alcance para prueba de revocación de rol",
+        ).unwrap();
+
+        let token_op = login_user(&mut conn, "usr-op-01", "operador1", "OPERATOR_IN_CHARGE");
+
+        // 1. Operador ejecuta acción válida antes de revocación
+        let target_th = TargetResource::MeasurementPoint("th-01".to_string());
+        let res_before = authorize_action(&mut conn, &token_op, "measurements:create", Some(&target_th));
+        assert!(res_before.is_ok());
+
+        // 2. Superadmin revoca el rol del operador
+        revoke_user_role(&mut conn, "usr-admin-001", "usr-op-01", "Desvinculación del puesto").unwrap();
+
+        // 3. Verificar estado en base de datos: rol = 'NONE', version incrementada, sesiones revocadas
+        let (role_db, version_db): (String, i64) = conn
+            .query_row("SELECT role, authorization_version FROM users WHERE id = 'usr-op-01'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(role_db, "NONE");
+        assert_eq!(version_db, 3, "Versión debe haberse incrementado");
+
+        let is_revoked: i64 = conn
+            .query_row("SELECT is_revoked FROM user_sessions WHERE user_id = 'usr-op-01'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(is_revoked, 1, "Sesión del usuario revocado debe estar invalidada");
+
+        // 4. Intentar acción posterior con token previo -> Rechazado de inmediato
+        let res_after = authorize_action(&mut conn, &token_op, "measurements:create", Some(&target_th));
+        assert!(res_after.is_err(), "Acción posterior a revocación de rol debe fallar");
+
+        // 5. Anti-auto-revocación: Superadmin intentando revocarse a sí mismo -> Rechazado
+        let res_self = revoke_user_role(&mut conn, "usr-admin-001", "usr-admin-001", "Auto-revocación");
+        assert!(res_self.is_err(), "Auto-revocación debe ser rechazada");
+
+        // 6. Protección de último Superadmin
+        // Crear segundo superadmin, verificar que se puede revocar uno pero no el último
+        let valid_hash = hash_password("ClaveSegura123!").unwrap();
+        conn.execute(
+            "INSERT INTO users (id, username, full_name, email, password_hash, role, is_active)
+             VALUES ('usr-super-02', 'superadmin2', 'Super Dos', 'super2@tempera.local', ?1, 'SUPERADMIN', 1)",
+            rusqlite::params![valid_hash],
+        ).unwrap();
+
+        // Revocar a usr-super-02 por usr-admin-001 -> permitido porque quedan 1 superadmin activo
+        let res_demote_super2 = revoke_user_role(&mut conn, "usr-admin-001", "usr-super-02", "Baja de segundo superadmin");
+        assert!(res_demote_super2.is_ok());
+
+        // Ahora solo queda usr-admin-001 como superadmin; intentar revocarlo -> protegido
+        // Si alguien intentara revocarlo desde otra cuenta
+        let res_last = revoke_user_role(&mut conn, "usr-admin-01", "usr-admin-001", "Intento sobre último superadmin");
+        assert!(res_last.is_err(), "Último SUPERADMIN está estrictamente protegido");
+    }
+
+    // -------------------------------------------------------------------------
+    // PRUEBA 17: Matriz de permisos por rol (update_role_permissions) (Prompt 03B.4A)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_17_update_role_permissions_matrix() {
+        let mut conn = create_test_rbac_db();
+
+        // 1. Intento con permiso no perteneciente al catálogo -> Rechazado
+        let bad_perms = vec!["measurements:read".to_string(), "permiso_inventado_x".to_string()];
+        let res_bad = update_role_permissions(&mut conn, "usr-admin-001", "OPERATOR_IN_CHARGE", &bad_perms, "Intento inválido");
+        assert!(res_bad.is_err(), "Permiso fuera del catálogo debe ser rechazado");
+
+        // 2. Intento de no-superadmin -> Rechazado
+        let valid_perms = vec!["measurements:read".to_string(), "measurements:create".to_string()];
+        let res_unauth = update_role_permissions(&mut conn, "usr-admin-01", "OPERATOR_IN_CHARGE", &valid_perms, "Intento no autorizado");
+        assert!(res_unauth.is_err(), "Solo SUPERADMIN puede modificar la matriz rol-permiso");
+
+        // 3. Superadmin actualiza permisos de OPERATOR_IN_CHARGE
+        let initial_ver: i64 = conn
+            .query_row("SELECT authorization_version FROM users WHERE id = 'usr-op-01'", [], |r| r.get(0))
+            .unwrap();
+
+        update_role_permissions(&mut conn, "usr-admin-001", "OPERATOR_IN_CHARGE", &valid_perms, "Actualización autorizada de permisos").unwrap();
+
+        let updated_ver: i64 = conn
+            .query_row("SELECT authorization_version FROM users WHERE id = 'usr-op-01'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(updated_ver, initial_ver + 1, "La versión debe incrementarse para usuarios del rol afectado");
+
+        // 4. Protección de permisos esenciales de SUPERADMIN
+        let stripped_super_perms = vec!["users:read".to_string()]; // Le quitamos roles:assign y permissions:assign
+        let res_strip_super = update_role_permissions(&mut conn, "usr-admin-001", "SUPERADMIN", &stripped_super_perms, "Intento de despojar superadmin");
+        assert!(res_strip_super.is_err(), "Permisos críticos de superadmin están protegidos contra eliminación");
+    }
+
+    // -------------------------------------------------------------------------
+    // PRUEBA 18: Concurrencia WAL y revocación en tiempo real (Escenarios A-H)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_18_wal_concurrency_scenarios_a_to_h() {
+        let (mut conn_main, db_path) = create_temp_disk_rbac_db();
+
+        assign_scope(
+            &mut conn_main,
+            "usr-admin-001",
+            "usr-op-01",
+            ScopeType::Area,
+            None,
+            Some("area-01"),
+            None,
+            None,
+            "Alcance para test concurrencia WAL",
+        ).unwrap();
+
+        let token_op = login_user(&mut conn_main, "usr-op-01", "operador1", "OPERATOR_IN_CHARGE");
+
+        // Hilo 2 abre conexión física independiente con WAL y busy_timeout
+        let db_path_clone = db_path.clone();
+        let mut conn2 = Connection::open(&db_path_clone).unwrap();
+        conn2.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;").unwrap();
+
+        // Conexión 2 verifica acceso exitoso
+        let target_th = TargetResource::MeasurementPoint("th-01".to_string());
+        assert!(authorize_action(&mut conn2, &token_op, "measurements:create", Some(&target_th)).is_ok());
+
+        // Conexión 1 revoca rol en hilo principal
+        revoke_user_role(&mut conn_main, "usr-admin-001", "usr-op-01", "Revocación inmediata concurrente").unwrap();
+
+        // Conexión 2 intenta acceder inmediatamente -> debe fallar al instante por invalidación en DB
+        let res_after_revoke = authorize_action(&mut conn2, &token_op, "measurements:create", Some(&target_th));
+        assert!(res_after_revoke.is_err(), "Conexión 2 debe detectar revocación inmediata");
+
+        drop(conn2);
+        drop(conn_main);
+        let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
     }
 }

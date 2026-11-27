@@ -16,7 +16,7 @@ use crate::error::{TemperaError, TemperaResult};
 use crate::auth::{
     session::log_session_audit_entry,
     rbac::{
-        catalog::Role,
+        catalog::{self, Role},
         scope::{ScopeAssignment, ScopeType, TargetResource, resolve_target_hierarchy},
     },
 };
@@ -525,5 +525,261 @@ fn log_escalation_attempt(
         &now_utc,
     );
 
+    Ok(())
+}
+
+/// Revoca el rol activo de un usuario, dejándolo sin privilegios operativos (`role = 'NONE'`)
+/// e invalidando inmediatamente sus sesiones activas de forma atómica.
+pub fn revoke_user_role(
+    conn: &mut Connection,
+    actor_user_id: &str,
+    target_user_id: &str,
+    reason: &str,
+) -> TemperaResult<()> {
+    if reason.trim().is_empty() {
+        return Err(TemperaError::Validation("El motivo de revocación de rol es obligatorio".into()));
+    }
+
+    // 1. Prohibición de auto-revocación para eludir controles
+    if actor_user_id == target_user_id {
+        log_escalation_attempt(conn, actor_user_id, target_user_id, "SELF_ROLE_REVOCATION_BLOCKED")?;
+        return Err(TemperaError::Conflict("Un usuario no puede revocar su propio rol institucional".into()));
+    }
+
+    // 2. Verificar existencia y rol de actor y objetivo
+    let actor_role_str: String = conn
+        .query_row("SELECT role FROM users WHERE id = ?1 AND is_active = 1", [actor_user_id], |r| r.get(0))
+        .map_err(|_| TemperaError::Unauthorized("Actor no encontrado o inactivo".into()))?;
+
+    let actor_role = Role::parse(&actor_role_str)
+        .ok_or_else(|| TemperaError::Unauthorized("Rol del actor no reconocido".into()))?;
+
+    let (target_role_str, current_auth_version): (String, i64) = conn
+        .query_row(
+            "SELECT role, authorization_version FROM users WHERE id = ?1",
+            [target_user_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|_| TemperaError::NotFound(format!("Usuario objetivo '{}' no encontrado", target_user_id)))?;
+
+    // Si ya no tiene rol o ya está revocado
+    if target_role_str == "NONE" || target_role_str.trim().is_empty() {
+        return Err(TemperaError::Conflict("El usuario objetivo ya no posee ningún rol activo".into()));
+    }
+
+    let target_current_role = Role::parse(&target_role_str)
+        .ok_or_else(|| TemperaError::Validation("Rol actual del usuario objetivo no reconocido".into()))?;
+
+    // 3. Reglas de jerarquía y no escalamiento
+    if actor_role != Role::Superadmin {
+        // Ningún no-Superadmin puede revocar a un usuario de rango igual o superior
+        if target_current_role.hierarchy_rank() >= actor_role.hierarchy_rank() {
+            log_escalation_attempt(conn, actor_user_id, target_user_id, "REVOKE_EQUAL_OR_HIGHER_USER_BLOCKED")?;
+            return Err(TemperaError::Unauthorized(
+                "No se puede revocar el rol de un usuario con rango igual o superior al propio".into(),
+            ));
+        }
+    }
+
+    // 4. Protección del último Superadministrador activo
+    if target_current_role == Role::Superadmin {
+        let active_superadmins: i64 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM users WHERE role IN ('superadmin', 'SUPERADMIN') AND is_active = 1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(TemperaError::Database)?;
+
+        if active_superadmins <= 1 {
+            return Err(TemperaError::Conflict(
+                "Operación cancelada: No se puede revocar al último Superadministrador activo del sistema".into(),
+            ));
+        }
+    }
+
+    // 5. Transacción atómica: actualizar rol a 'NONE', elevar versión de autorización y revocar sesiones activas
+    let tx = conn.transaction()?;
+
+    let new_auth_version = current_auth_version + 1;
+    let now_utc = chrono::Utc::now().to_rfc3339();
+
+    tx.execute(
+        "UPDATE users SET role = 'NONE', authorization_version = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2",
+        params![new_auth_version, target_user_id],
+    )?;
+
+    // Revocar todas las sesiones activas del usuario objetivo para que no continúe operando con autorizaciones residuales
+    tx.execute(
+        "UPDATE user_sessions 
+         SET is_revoked = 1, revoked_reason = 'ADMIN_REVOCATION'
+         WHERE user_id = ?1 AND is_revoked = 0",
+        params![target_user_id],
+    )?;
+
+    // Registrar en user_authorization_history
+    let history_id = format!("ath-hist-{}", Uuid::new_v4());
+    let details = serde_json::json!({
+        "previous_role": target_current_role.as_str(),
+        "new_role": "NONE",
+        "new_authorization_version": new_auth_version,
+        "sessions_revoked": true,
+    }).to_string();
+
+    tx.execute(
+        "INSERT INTO user_authorization_history (
+            id, user_id, actor_user_id, action_type, target_role, details, reason, performed_at_utc
+        ) VALUES (?1, ?2, ?3, 'ROLE_REVOKED', 'NONE', ?4, ?5, ?6)",
+        params![history_id, target_user_id, actor_user_id, details, reason, now_utc],
+    )?;
+
+    // Registrar en audit_trail
+    log_session_audit_entry(
+        &tx,
+        Some(actor_user_id),
+        "USER_ROLE_REVOKED",
+        target_user_id,
+        Some(&serde_json::json!({ "role": target_current_role.as_str() }).to_string()),
+        Some(&serde_json::json!({ "role": "NONE", "authorization_version": new_auth_version }).to_string()),
+        Some(reason),
+        None,
+        None,
+        &now_utc,
+    )?;
+
+    tx.commit()?;
+    Ok(())
+}
+
+/// Modifica la matriz institucional de permisos para un rol canónico.
+/// Reservado exclusivamente para SUPERADMIN (Rango 100).
+/// Valida pertenencia al catálogo, actualiza la matriz atómicamente y eleva la versión de
+/// autorización de todos los usuarios que posean el rol.
+pub fn update_role_permissions(
+    conn: &mut Connection,
+    actor_user_id: &str,
+    target_role_name: &str,
+    new_permissions: &[String],
+    reason: &str,
+) -> TemperaResult<()> {
+    if reason.trim().is_empty() {
+        return Err(TemperaError::Validation("El motivo de actualización de matriz de permisos es obligatorio".into()));
+    }
+
+    // 1. Verificar que el actor sea SUPERADMIN activo
+    let actor_role_str: String = conn
+        .query_row("SELECT role FROM users WHERE id = ?1 AND is_active = 1", [actor_user_id], |r| r.get(0))
+        .map_err(|_| TemperaError::Unauthorized("Actor no encontrado o inactivo".into()))?;
+
+    let actor_role = Role::parse(&actor_role_str)
+        .ok_or_else(|| TemperaError::Unauthorized("Rol del actor no reconocido".into()))?;
+
+    if actor_role != Role::Superadmin {
+        log_escalation_attempt(conn, actor_user_id, target_role_name, "ROLE_PERMISSIONS_UPDATE_UNAUTHORIZED")?;
+        return Err(TemperaError::Unauthorized(
+            "Solo un Superadministrador puede modificar la matriz de permisos de roles".into(),
+        ));
+    }
+
+    // 2. Verificar que el rol objetivo exista y sea reconocido
+    let target_role = Role::parse(target_role_name)
+        .ok_or_else(|| TemperaError::Validation(format!("Rol '{}' no reconocido por el sistema", target_role_name)))?;
+
+    // 3. Proteger rol SUPERADMIN para que conserve permisos esenciales del sistema
+    if target_role == Role::Superadmin {
+        let essential_perms = ["users:create", "roles:assign", "permissions:assign", "security:manage", "audit:read"];
+        for ep in &essential_perms {
+            if !new_permissions.iter().any(|p| p == ep) {
+                return Err(TemperaError::Validation(format!(
+                    "No se puede retirar el permiso esencial '{}' del rol SUPERADMIN",
+                    ep
+                )));
+            }
+        }
+    }
+
+    // 4. Validar que todos los permisos solicitados existan en el catálogo formal y estén activos
+    for p_id in new_permissions {
+        if !catalog::is_valid_permission_id(p_id) {
+            return Err(TemperaError::Validation(format!(
+                "El permiso '{}' no existe en el catálogo formal de permisos",
+                p_id
+            )));
+        }
+
+        let is_active: Option<i64> = conn
+            .query_row("SELECT is_active FROM permissions WHERE id = ?1", [p_id], |r| r.get(0))
+            .ok();
+
+        if is_active != Some(1) {
+            return Err(TemperaError::Validation(format!(
+                "El permiso '{}' está inactivo o no habilitado en la base de datos",
+                p_id
+            )));
+        }
+    }
+
+    // 5. Transacción atómica
+    let tx = conn.transaction()?;
+    let now_utc = chrono::Utc::now().to_rfc3339();
+
+    // Consultar permisos anteriores para trazabilidad
+    let old_perms: Vec<String> = {
+        let mut stmt = tx.prepare("SELECT permission_id FROM role_permissions WHERE role_name = ?1 ORDER BY permission_id ASC")?;
+        let res = stmt
+            .query_map([target_role.as_str()], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        res
+    };
+
+    // Reemplazar permisos en role_permissions
+    tx.execute("DELETE FROM role_permissions WHERE role_name = ?1", [target_role.as_str()])?;
+
+    for p_id in new_permissions {
+        tx.execute(
+            "INSERT INTO role_permissions (role_name, permission_id, granted_at_utc) VALUES (?1, ?2, ?3)",
+            params![target_role.as_str(), p_id, now_utc],
+        )?;
+    }
+
+    // Incrementar authorization_version de todos los usuarios con este rol
+    tx.execute(
+        "UPDATE users SET authorization_version = authorization_version + 1, updated_at = CURRENT_TIMESTAMP
+         WHERE role = ?1",
+        [target_role.as_str()],
+    )?;
+
+    // Registrar en user_authorization_history
+    let history_id = format!("ath-hist-{}", Uuid::new_v4());
+    let details = serde_json::json!({
+        "role_name": target_role.as_str(),
+        "previous_permissions_count": old_perms.len(),
+        "new_permissions_count": new_permissions.len(),
+        "previous_permissions": old_perms,
+        "new_permissions": new_permissions,
+    }).to_string();
+
+    tx.execute(
+        "INSERT INTO user_authorization_history (
+            id, user_id, actor_user_id, action_type, target_role, details, reason, performed_at_utc
+        ) VALUES (?1, ?2, ?3, 'AUTH_VERSION_BUMPED', ?4, ?5, ?6, ?7)",
+        params![history_id, actor_user_id, actor_user_id, target_role.as_str(), details, reason, now_utc],
+    )?;
+
+    // Registrar en audit_trail con encadenamiento criptográfico
+    log_session_audit_entry(
+        &tx,
+        Some(actor_user_id),
+        "ROLE_PERMISSIONS_MATRIX_UPDATED",
+        target_role.as_str(),
+        Some(&serde_json::to_string(&old_perms).unwrap_or_default()),
+        Some(&serde_json::to_string(&new_permissions).unwrap_or_default()),
+        Some(reason),
+        None,
+        None,
+        &now_utc,
+    )?;
+
+    tx.commit()?;
     Ok(())
 }

@@ -27,6 +27,12 @@ pub struct AuthorizedContext {
     pub authorization_version: i64,
 }
 
+impl AuthorizedContext {
+    pub fn is_global(&self) -> bool {
+        self.role == Role::Superadmin
+    }
+}
+
 /// Motor central de autorización.
 /// Evalúa de forma transaccional y determinista:
 /// 1. Vigencia y autenticidad del token de sesión.

@@ -26,5 +26,6 @@ pub use engine::{
 
 pub use service::{
     UserAuthorizationSummary, UserAuthHistoryRecord,
-    assign_role, assign_scope, revoke_scope, get_user_authorization,
+    assign_role, revoke_user_role, update_role_permissions,
+    assign_scope, revoke_scope, get_user_authorization,
 };
