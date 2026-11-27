@@ -94,8 +94,8 @@ pub fn get_system_stats(db: State<DbState>, session_token: Option<String>) -> Re
                            WHERE s.user_id = ?2 AND s.is_active = 1
                              AND (
                                  s.scope_type = 'GLOBAL'
-                                 OR (s.scope_type = 'FACILITY' AND s.facility_id = COALESCE(loc_a.facility_id, e.facility_id))
-                                 OR (s.scope_type = 'AREA' AND s.area_id = COALESCE(loc.area_id, e.area_id))
+                                 OR (s.scope_type = 'FACILITY' AND loc_a.facility_id IS NOT NULL AND loc_a.is_active = 1 AND s.facility_id = loc_a.facility_id)
+                                 OR (s.scope_type = 'AREA' AND loc.area_id IS NOT NULL AND loc_a.is_active = 1 AND s.area_id = loc.area_id)
                                  OR (s.scope_type = 'EQUIPMENT' AND s.equipment_id = e.id)
                                  OR (s.scope_type = 'POINT' AND s.measurement_point_id = t.id)
                              )
@@ -120,8 +120,8 @@ pub fn get_system_stats(db: State<DbState>, session_token: Option<String>) -> Re
                            WHERE s.user_id = ?2 AND s.is_active = 1
                              AND (
                                  s.scope_type = 'GLOBAL'
-                                 OR (s.scope_type = 'FACILITY' AND s.facility_id = COALESCE(loc_a.facility_id, e.facility_id))
-                                 OR (s.scope_type = 'AREA' AND s.area_id = COALESCE(loc.area_id, e.area_id))
+                                 OR (s.scope_type = 'FACILITY' AND loc_a.facility_id IS NOT NULL AND loc_a.is_active = 1 AND s.facility_id = loc_a.facility_id)
+                                 OR (s.scope_type = 'AREA' AND loc.area_id IS NOT NULL AND loc_a.is_active = 1 AND s.area_id = loc.area_id)
                                  OR (s.scope_type = 'EQUIPMENT' AND s.equipment_id = e.id)
                                  OR (s.scope_type = 'POINT' AND s.measurement_point_id = t.id)
                              )
@@ -185,8 +185,8 @@ pub fn get_recent_incidents(
                 WHERE s.user_id = ?2 AND s.is_active = 1
                   AND (
                       s.scope_type = 'GLOBAL'
-                      OR (s.scope_type = 'FACILITY' AND s.facility_id = COALESCE(loc_a.facility_id, e.facility_id))
-                      OR (s.scope_type = 'AREA' AND s.area_id = COALESCE(loc.area_id, e.area_id))
+                      OR (s.scope_type = 'FACILITY' AND loc_a.facility_id IS NOT NULL AND loc_a.is_active = 1 AND s.facility_id = loc_a.facility_id)
+                      OR (s.scope_type = 'AREA' AND loc.area_id IS NOT NULL AND loc_a.is_active = 1 AND s.area_id = loc.area_id)
                       OR (s.scope_type = 'EQUIPMENT' AND s.equipment_id = e.id)
                       OR (s.scope_type = 'POINT' AND s.measurement_point_id = t.id)
                   )
@@ -319,7 +319,17 @@ pub fn trigger_backup(
                 "Acceso denegado: Los respaldos de base de datos son operaciones globales restringidas exclusivamente a SUPERADMIN".to_string()
             ));
         }
-        backup::create_sqlite_backup(conn, &db.backup_dir, user_id.as_deref(), "manual")
+
+        // Protección de identidad: La identidad responsable se deriva estrictamente del contexto de sesión
+        if let Some(ref supplied_uid) = user_id {
+            if supplied_uid != &auth_ctx.user_id {
+                return Err(crate::error::TemperaError::Unauthorized(
+                    "Identidad manipulada: el user_id suministrado no coincide con la identidad autenticada de la sesión".to_string()
+                ));
+            }
+        }
+
+        backup::create_sqlite_backup(conn, &db.backup_dir, Some(&auth_ctx.user_id), "manual")
     })
     .map_err(|e| e.to_string())
 }
@@ -343,5 +353,39 @@ pub fn check_backup_integrity(
     })
     .map_err(|e| e.to_string())?;
 
-    backup::verify_backup_integrity(Path::new(&file_path)).map_err(|e| e.to_string())
+    // Protección estricta contra Path Traversal y manipulación de archivos:
+    // 1. Prohibir secuencias de escape de directorio '..'
+    if file_path.contains("..") {
+        return Err("Ruta de archivo no permitida: intento de path traversal detectado".to_string());
+    }
+
+    // 2. Obtener ruta canónica del directorio autorizado de respaldos
+    let backup_dir_canon = std::fs::canonicalize(&db.backup_dir)
+        .map_err(|e| format!("Directorio de respaldos inaccesible o inexistente: {}", e))?;
+
+    let path = Path::new(&file_path);
+    let resolved_path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        backup_dir_canon.join(path)
+    };
+
+    // 3. Validación de extensión permitida (.db, .bak, .sqlite)
+    let ext = resolved_path.extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
+    if ext != "db" && ext != "bak" && ext != "sqlite" {
+        return Err(format!("Extensión de archivo de respaldo no válida: '{}'. Se requiere .db, .bak o .sqlite", ext));
+    }
+
+    // 4. Verificar que el archivo exista y esté canónicamente contenido dentro de db.backup_dir
+    let canonical_file = std::fs::canonicalize(&resolved_path)
+        .map_err(|e| format!("Archivo de respaldo no encontrado o inaccesible: {}", e))?;
+
+    if !canonical_file.starts_with(&backup_dir_canon) {
+        return Err("Acceso denegado: el archivo especificado se encuentra fuera del directorio autorizado de respaldos".to_string());
+    }
+
+    backup::verify_backup_integrity(&canonical_file).map_err(|e| e.to_string())
 }

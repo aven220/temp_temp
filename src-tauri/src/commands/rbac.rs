@@ -83,7 +83,9 @@ pub fn get_permissions_catalog(
 }
 
 /// Consulta el estado de autorización vigente de un usuario (rol, permisos y alcances).
-/// Permiso requerido: `users:read`.
+/// Reglas de control de acceso (PROMPT 03B.4B):
+/// - Un usuario puede consultar su propio estado de autorización sin permisos de administración general.
+/// - Consultar a terceros exige permiso `users:read`, superioridad jerárquica y cobertura de jurisdicción.
 #[tauri::command]
 pub fn get_user_authorization(
     db: State<DbState>,
@@ -91,7 +93,11 @@ pub fn get_user_authorization(
     session_token: String,
 ) -> Result<UserAuthorizationSummary, String> {
     db.with_write_conn(|conn| {
-        rbac::authorize_action(conn, &session_token, "users:read", None)?;
+        let auth_ctx = rbac::authenticate_session(conn, &session_token)?;
+        if auth_ctx.user_id != user_id {
+            rbac::authorize_action(conn, &session_token, "users:read", None)?;
+            rbac::validate_actor_can_inspect_user(conn, &auth_ctx.user_id, &user_id)?;
+        }
         rbac::get_user_authorization(conn, &user_id)
     })
     .map_err(|e| e.to_string())
@@ -168,7 +174,9 @@ pub fn revoke_user_scope(
 }
 
 /// Consulta el historial inmutable de cambios de autorización y privilegios de un usuario.
-/// Permiso requerido: `audit:read`.
+/// Reglas de control de acceso (PROMPT 03B.4B):
+/// - Un usuario puede consultar su propio historial sin permisos de auditoría general.
+/// - Consultar a terceros exige permiso `audit:read`, superioridad jerárquica y cobertura de jurisdicción.
 #[tauri::command]
 pub fn get_authorization_history(
     db: State<DbState>,
@@ -176,7 +184,11 @@ pub fn get_authorization_history(
     session_token: String,
 ) -> Result<Vec<UserAuthHistoryRecord>, String> {
     db.with_write_conn(|conn| {
-        rbac::authorize_action(conn, &session_token, "audit:read", None)?;
+        let auth_ctx = rbac::authenticate_session(conn, &session_token)?;
+        if auth_ctx.user_id != user_id {
+            rbac::authorize_action(conn, &session_token, "audit:read", None)?;
+            rbac::validate_actor_can_inspect_user(conn, &auth_ctx.user_id, &user_id)?;
+        }
 
         let mut stmt = conn.prepare(
             "SELECT id, user_id, actor_user_id, action_type, target_role, target_scope_id, details, reason, performed_at_utc

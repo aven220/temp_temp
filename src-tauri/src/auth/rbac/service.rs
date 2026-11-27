@@ -17,7 +17,7 @@ use crate::auth::{
     session::log_session_audit_entry,
     rbac::{
         catalog::{self, Role},
-        scope::{ScopeAssignment, ScopeType, TargetResource, resolve_target_hierarchy},
+        scope::{ScopeAssignment, ScopeType, TargetResource, ResolvedHierarchy, resolve_target_hierarchy},
     },
 };
 
@@ -46,6 +46,116 @@ pub struct UserAuthHistoryRecord {
     pub performed_at_utc: String,
 }
 
+/// Consulta todos los alcances activos de un usuario.
+pub fn get_user_active_scope_assignments(
+    conn: &Connection,
+    user_id: &str,
+) -> TemperaResult<Vec<ScopeAssignment>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, user_id, scope_type, facility_id, area_id, equipment_id, measurement_point_id, is_active
+         FROM user_authorization_scopes
+         WHERE user_id = ?1 AND is_active = 1
+         ORDER BY assigned_at_utc ASC",
+    )?;
+
+    let rows = stmt.query_map([user_id], |r| {
+        let st_str: String = r.get(2)?;
+        Ok(ScopeAssignment {
+            id: r.get(0)?,
+            user_id: r.get(1)?,
+            scope_type: ScopeType::parse(&st_str).unwrap_or(ScopeType::Point),
+            facility_id: r.get(3)?,
+            area_id: r.get(4)?,
+            equipment_id: r.get(5)?,
+            measurement_point_id: r.get(6)?,
+            is_active: r.get::<_, i64>(7)? == 1,
+        })
+    })?;
+
+    let mut list = Vec::new();
+    for r in rows {
+        list.push(r.map_err(TemperaError::Database)?);
+    }
+    Ok(list)
+}
+
+/// Valida si un actor tiene jurisdicción y jerarquía institucional para inspeccionar
+/// los privilegios, resumen o historial de un usuario objetivo.
+/// Reglas:
+/// - Un usuario siempre puede inspeccionar su propio perfil.
+/// - SUPERADMIN puede inspeccionar a cualquier usuario.
+/// - Administradores u otros roles solo pueden inspeccionar a usuarios de rango inferior
+///   cuyos alcances activos estén contenidos/cubiertos por los alcances del actor.
+pub fn validate_actor_can_inspect_user(
+    conn: &Connection,
+    actor_user_id: &str,
+    target_user_id: &str,
+) -> TemperaResult<()> {
+    if actor_user_id == target_user_id {
+        return Ok(());
+    }
+
+    let actor_role_str: String = conn
+        .query_row("SELECT role FROM users WHERE id = ?1 AND is_active = 1", [actor_user_id], |r| r.get(0))
+        .map_err(|_| TemperaError::Unauthorized("Actor no encontrado o inactivo".into()))?;
+
+    let actor_role = Role::parse(&actor_role_str)
+        .ok_or_else(|| TemperaError::Unauthorized("Rol del actor no reconocido".into()))?;
+
+    if actor_role == Role::Superadmin {
+        return Ok(());
+    }
+
+    let target_role_str: String = conn
+        .query_row("SELECT role FROM users WHERE id = ?1", [target_user_id], |r| r.get(0))
+        .map_err(|_| TemperaError::NotFound(format!("Usuario objetivo '{}' no encontrado", target_user_id)))?;
+
+    let target_role = Role::parse(&target_role_str)
+        .ok_or_else(|| TemperaError::Validation("Rol del usuario objetivo no reconocido".into()))?;
+
+    if target_role.hierarchy_rank() >= actor_role.hierarchy_rank() {
+        return Err(TemperaError::Unauthorized(
+            "No se permite consultar la información de un usuario de rango igual o superior al propio".into(),
+        ));
+    }
+
+    let actor_scopes = get_user_active_scope_assignments(conn, actor_user_id)?;
+    let target_scopes = get_user_active_scope_assignments(conn, target_user_id)?;
+
+    for ts in &target_scopes {
+        let ts_resolved = ResolvedHierarchy {
+            facility_id: ts.facility_id.clone(),
+            area_id: ts.area_id.clone(),
+            equipment_id: ts.equipment_id.clone(),
+            measurement_point_id: ts.measurement_point_id.clone(),
+        };
+
+        if !actor_scopes.iter().any(|ascope| ascope.covers(&ts_resolved)) {
+            return Err(TemperaError::Unauthorized(
+                "El usuario objetivo posee alcances fuera de la jurisdicción del administrador".into(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Valida si un actor tiene jerarquía y jurisdicción institucional para modificar
+/// los privilegios, rol o alcances de un usuario objetivo (impide auto-modificación).
+pub fn validate_actor_can_manage_user(
+    conn: &Connection,
+    actor_user_id: &str,
+    target_user_id: &str,
+) -> TemperaResult<()> {
+    if actor_user_id == target_user_id {
+        return Err(TemperaError::Conflict(
+            "Un usuario no puede gestionar o alterar sus propios privilegios o alcances".into(),
+        ));
+    }
+
+    validate_actor_can_inspect_user(conn, actor_user_id, target_user_id)
+}
+
 /// Asigna un rol institucional canónico a un usuario objetivo con protección estricta contra escalamiento.
 pub fn assign_role(
     conn: &mut Connection,
@@ -58,11 +168,8 @@ pub fn assign_role(
         return Err(TemperaError::Validation("El motivo de asignación de rol es obligatorio para trazabilidad".into()));
     }
 
-    // 1. Prohibición de auto-modificación (Sección 6.1)
-    if actor_user_id == target_user_id {
-        log_escalation_attempt(conn, actor_user_id, target_user_id, "SELF_ROLE_MODIFICATION_BLOCKED")?;
-        return Err(TemperaError::Conflict("Un usuario no puede modificar su propio rol institucional".into()));
-    }
+    // 1. Prohibición de auto-modificación y validación de jerarquía y jurisdicción
+    validate_actor_can_manage_user(conn, actor_user_id, target_user_id)?;
 
     // 2. Obtener rol actual del actor y del usuario objetivo
     let actor_role_str: String = conn
@@ -187,11 +294,8 @@ pub fn assign_scope(
         return Err(TemperaError::Validation("El motivo de asignación de alcance es obligatorio".into()));
     }
 
-    // 1. Prohibición de auto-modificación
-    if actor_user_id == target_user_id {
-        log_escalation_attempt(conn, actor_user_id, target_user_id, "SELF_SCOPE_MODIFICATION_BLOCKED")?;
-        return Err(TemperaError::Conflict("Un usuario no puede asignarse o ampliar sus propios alcances".into()));
-    }
+    // 1. Prohibición de auto-modificación y validación de jerarquía y jurisdicción institucional
+    validate_actor_can_manage_user(conn, actor_user_id, target_user_id)?;
 
     // 2. Verificar que actor y objetivo existan
     let actor_role_str: String = conn
@@ -221,30 +325,10 @@ pub fn assign_scope(
         };
 
         let resolved_req = resolve_target_hierarchy(conn, &requested_res)?;
-
-        let mut stmt = conn.prepare(
-            "SELECT id, user_id, scope_type, facility_id, area_id, equipment_id, measurement_point_id, is_active
-             FROM user_authorization_scopes
-             WHERE user_id = ?1 AND is_active = 1",
-        )?;
-
-        let actor_scopes = stmt.query_map([actor_user_id], |r| {
-            let st: String = r.get(2)?;
-            Ok(ScopeAssignment {
-                id: r.get(0)?,
-                user_id: r.get(1)?,
-                scope_type: ScopeType::parse(&st).unwrap_or(ScopeType::Point),
-                facility_id: r.get(3)?,
-                area_id: r.get(4)?,
-                equipment_id: r.get(5)?,
-                measurement_point_id: r.get(6)?,
-                is_active: r.get::<_, i64>(7)? == 1,
-            })
-        })?;
+        let actor_scopes = get_user_active_scope_assignments(conn, actor_user_id)?;
 
         let mut actor_covers = false;
-        for s in actor_scopes {
-            let sc = s.map_err(TemperaError::Database)?;
+        for sc in actor_scopes {
             if sc.covers(&resolved_req) {
                 actor_covers = true;
                 break;
@@ -364,11 +448,14 @@ pub fn revoke_scope(
         return Err(TemperaError::Validation("El motivo de revocación de alcance es obligatorio".into()));
     }
 
-    let (target_user_id, is_active, scope_type_str): (String, i64, String) = conn
+    let (target_user_id, is_active, scope_type_str, fac_opt, area_opt, eq_opt, pt_opt): (
+        String, i64, String, Option<String>, Option<String>, Option<String>, Option<String>
+    ) = conn
         .query_row(
-            "SELECT user_id, is_active, scope_type FROM user_authorization_scopes WHERE id = ?1",
+            "SELECT user_id, is_active, scope_type, facility_id, area_id, equipment_id, measurement_point_id
+             FROM user_authorization_scopes WHERE id = ?1",
             [scope_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
         )
         .map_err(|_| TemperaError::NotFound(format!("Alcance con ID '{}' no encontrado", scope_id)))?;
 
@@ -376,10 +463,30 @@ pub fn revoke_scope(
         return Err(TemperaError::Conflict("El alcance ya se encuentra revocado o inactivo".into()));
     }
 
-    // Prohibición de auto-revocación para alterar alcances propios
-    if actor_user_id == target_user_id {
-        log_escalation_attempt(conn, actor_user_id, &target_user_id, "SELF_SCOPE_REVOCATION_BLOCKED")?;
-        return Err(TemperaError::Conflict("Un usuario no puede revocar sus propios alcances".into()));
+    // Prohibición de auto-revocación y validación de jerarquía y jurisdicción institucional
+    validate_actor_can_manage_user(conn, actor_user_id, &target_user_id)?;
+
+    // Verificar si el actor cubre el alcance que se intenta revocar (no-Superadmin)
+    let actor_role_str: String = conn
+        .query_row("SELECT role FROM users WHERE id = ?1 AND is_active = 1", [actor_user_id], |r| r.get(0))
+        .map_err(|_| TemperaError::Unauthorized("Actor no encontrado o inactivo".into()))?;
+
+    let actor_role = Role::parse(&actor_role_str)
+        .ok_or_else(|| TemperaError::Unauthorized("Rol del actor no reconocido".into()))?;
+
+    if actor_role != Role::Superadmin {
+        let target_res = ResolvedHierarchy {
+            facility_id: fac_opt,
+            area_id: area_opt,
+            equipment_id: eq_opt,
+            measurement_point_id: pt_opt,
+        };
+        let actor_scopes = get_user_active_scope_assignments(conn, actor_user_id)?;
+        if !actor_scopes.iter().any(|s| s.covers(&target_res)) {
+            return Err(TemperaError::Unauthorized(
+                "No se puede revocar un alcance fuera de la propia jurisdicción".into(),
+            ));
+        }
     }
 
     let target_auth_version: i64 = conn
@@ -540,11 +647,8 @@ pub fn revoke_user_role(
         return Err(TemperaError::Validation("El motivo de revocación de rol es obligatorio".into()));
     }
 
-    // 1. Prohibición de auto-revocación para eludir controles
-    if actor_user_id == target_user_id {
-        log_escalation_attempt(conn, actor_user_id, target_user_id, "SELF_ROLE_REVOCATION_BLOCKED")?;
-        return Err(TemperaError::Conflict("Un usuario no puede revocar su propio rol institucional".into()));
-    }
+    // 1. Prohibición de auto-revocación y validación de jerarquía y jurisdicción institucional
+    validate_actor_can_manage_user(conn, actor_user_id, target_user_id)?;
 
     // 2. Verificar existencia y rol de actor y objetivo
     let actor_role_str: String = conn
@@ -598,7 +702,8 @@ pub fn revoke_user_role(
         }
     }
 
-    // 5. Transacción atómica: actualizar rol a 'NONE', elevar versión de autorización y revocar sesiones activas
+    // 5. Transacción atómica: actualizar rol a 'NONE', elevar versión de autorización,
+    //    revocar sesiones activas y desactivar todos sus alcances vigentes
     let tx = conn.transaction()?;
 
     let new_auth_version = current_auth_version + 1;
@@ -617,6 +722,14 @@ pub fn revoke_user_role(
         params![target_user_id],
     )?;
 
+    // Desactivar todos los alcances activos del usuario objetivo
+    tx.execute(
+        "UPDATE user_authorization_scopes 
+         SET is_active = 0, revoked_by_user_id = ?1, revoked_at_utc = ?2, revocation_reason = 'USER_ROLE_REVOKED'
+         WHERE user_id = ?3 AND is_active = 1",
+        params![actor_user_id, now_utc, target_user_id],
+    )?;
+
     // Registrar en user_authorization_history
     let history_id = format!("ath-hist-{}", Uuid::new_v4());
     let details = serde_json::json!({
@@ -624,6 +737,7 @@ pub fn revoke_user_role(
         "new_role": "NONE",
         "new_authorization_version": new_auth_version,
         "sessions_revoked": true,
+        "scopes_deactivated": true,
     }).to_string();
 
     tx.execute(

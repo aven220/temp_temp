@@ -21,11 +21,13 @@ pub use scope::{
 };
 
 pub use engine::{
-    AuthorizedContext, authorize_action,
+    AuthorizedContext, authorize_action, authenticate_session,
 };
 
 pub use service::{
     UserAuthorizationSummary, UserAuthHistoryRecord,
     assign_role, revoke_user_role, update_role_permissions,
     assign_scope, revoke_scope, get_user_authorization,
+    validate_actor_can_inspect_user, validate_actor_can_manage_user,
+    get_user_active_scope_assignments,
 };

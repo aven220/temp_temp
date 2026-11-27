@@ -216,9 +216,16 @@ pub fn verify_password(password: &str, phc_hash: &str) -> TemperaResult<bool> {
     }
 }
 
-/// Ejecuta una verificación contra el hash dummy de tiempo constante.
+/// Ejecuta una verificación contra el hash dummy pre-configurado como mitigación de temporización.
 /// Se utiliza cuando el usuario solicitado no existe, está inactivo, en cuarentena
 /// o posee un hash corrupto o legacy en la base de datos.
+///
+/// Nota de diseño y modelo de amenazas:
+/// El dummy hash es una mitigación práctica de ingeniería para reducir drásticamente la discrepancia
+/// temporal entre intentos con cuentas existentes e inexistentes al forzar la derivación completa
+/// de Argon2id (m=64MiB, t=3, p=2). No constituye una garantía teórica de tiempo constante absoluto
+/// en todas las circunstancias de hardware, dado que la latencia puede verse afectada por la contención
+/// de CPU, la jerarquía de caché de la arquitectura subyacente y la planificación del sistema operativo.
 pub fn verify_dummy(password: &str) {
     if let Ok(_permit) = get_argon2_limiter().acquire_permit(Duration::from_millis(ARGON2_PERMIT_TIMEOUT_MS)) {
         if let Ok(parsed_dummy) = PasswordHash::new(DUMMY_ARGON2ID_HASH) {

@@ -385,6 +385,14 @@ pub fn resolve_target_hierarchy(
                 return Err(TemperaError::Unauthorized("Sede histórica inactiva o no encontrada".into()));
             }
 
+            // Validar que el área histórica exista y esté activa
+            let area_active: Option<i64> = conn
+                .query_row("SELECT is_active FROM areas WHERE id = ?1", [&area_id], |r| r.get(0))
+                .ok();
+            if area_active != Some(1) {
+                return Err(TemperaError::Unauthorized("Área histórica inactiva o no encontrada".into()));
+            }
+
             Ok(ResolvedHierarchy {
                 facility_id: Some(fac_id),
                 area_id: Some(area_id),

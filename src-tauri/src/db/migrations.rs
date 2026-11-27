@@ -6,6 +6,7 @@ const MIGRATION_001_SQL: &str = include_str!("../../migrations/001_initial_schem
 const MIGRATION_002_SQL: &str = include_str!("../../migrations/002_definitive_model.sql");
 const MIGRATION_003_SQL: &str = include_str!("../../migrations/003_auth_security_subsystem.sql");
 const MIGRATION_004_SQL: &str = include_str!("../../migrations/004_rbac_subsystem.sql");
+const MIGRATION_005_SQL: &str = include_str!("../../migrations/005_location_history_temporal_integrity.sql");
 
 pub fn run_migrations(conn: &mut Connection) -> TemperaResult<()> {
     // 1. Asegurar tabla de control de versiones de esquema
@@ -88,6 +89,28 @@ pub fn run_migrations(conn: &mut Connection) -> TemperaResult<()> {
         log::info!("Aplicando migración RBAC 004_rbac_subsystem...");
         apply_migration_004(conn)?;
         log::info!("Migración 004 aplicada y verificada con éxito.");
+    }
+
+    // 6. Comprobar si migración 5 ya fue aplicada
+    let v5_applied: bool = conn
+        .query_row(
+            "SELECT COUNT(1) FROM schema_migrations WHERE version = 5",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|count| count > 0)
+        .unwrap_or(false);
+
+    if !v5_applied {
+        log::info!("Aplicando migración de integridad temporal 005_location_history_temporal_integrity...");
+        let tx = conn.transaction()?;
+        tx.execute_batch(MIGRATION_005_SQL)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, checksum) VALUES (?1, ?2, ?3)",
+            (5, "005_location_history_temporal_integrity", "v5_temporal_integrity_sha256"),
+        )?;
+        tx.commit()?;
+        log::info!("Migración 005 aplicada y verificada con éxito.");
     }
 
     Ok(())

@@ -33,20 +33,11 @@ impl AuthorizedContext {
     }
 }
 
-/// Motor central de autorización.
-/// Evalúa de forma transaccional y determinista:
-/// 1. Vigencia y autenticidad del token de sesión.
-/// 2. Estado de la cuenta de usuario (activa, no bloqueada, no en cuarentena).
-/// 3. Rol canónico asignado y versión de autorización vigente.
-/// 4. Pertenencia del permiso solicitado al catálogo formal (denegar permisos desconocidos).
-/// 5. Concesión explícita del permiso al rol en la matriz persistente de base de datos.
-/// 6. Cobertura del alcance jerárquico organizacional sobre el recurso objetivo.
-/// 7. Registro forense de intentos denegados en audit_trail con encadenamiento SHA-256.
-pub fn authorize_action(
+/// Valida la sesión activa y verifica atómicamente el estado del usuario en la base de datos
+/// (activo, no en cuarentena, rol canónico reconocido y versión de autorización vigente).
+pub fn authenticate_session(
     conn: &mut Connection,
     session_token: &str,
-    required_permission: &str,
-    target: Option<&TargetResource>,
 ) -> TemperaResult<AuthorizedContext> {
     // 1. Validar la sesión
     let session_val = validate_session(conn, session_token)?;
@@ -93,19 +84,16 @@ pub fn authorize_action(
     };
 
     if is_active != 1 {
-        log_security_denial(conn, &user_id, required_permission, "USER_INACTIVE")?;
         return Err(TemperaError::Unauthorized("Acceso denegado: Usuario inactivo administrativamente".into()));
     }
 
     if is_quarantined == 1 {
-        log_security_denial(conn, &user_id, required_permission, "USER_QUARANTINED")?;
         return Err(TemperaError::Unauthorized("Acceso denegado: Usuario en cuarentena de seguridad".into()));
     }
 
     let role = match Role::parse(&role_str) {
         Some(r) => r,
         None => {
-            log_security_denial(conn, &user_id, required_permission, "INVALID_OR_UNKNOWN_ROLE")?;
             return Err(TemperaError::Unauthorized(format!(
                 "Acceso denegado: Rol '{}' no reconocido por el sistema",
                 role_str
@@ -113,9 +101,41 @@ pub fn authorize_action(
         }
     };
 
+    Ok(AuthorizedContext {
+        session_id,
+        user_id,
+        username: current_username,
+        role,
+        authorization_version: auth_version,
+    })
+}
+
+/// Motor central de autorización.
+/// Evalúa de forma transaccional y determinista:
+/// 1. Vigencia y autenticidad del token de sesión.
+/// 2. Estado de la cuenta de usuario (activa, no bloqueada, no en cuarentena).
+/// 3. Rol canónico asignado y versión de autorización vigente.
+/// 4. Pertenencia del permiso solicitado al catálogo formal (denegar permisos desconocidos).
+/// 5. Concesión explícita del permiso al rol en la matriz persistente de base de datos.
+/// 6. Cobertura del alcance jerárquico organizacional sobre el recurso objetivo.
+/// 7. Registro forense de intentos denegados en audit_trail con encadenamiento SHA-256.
+pub fn authorize_action(
+    conn: &mut Connection,
+    session_token: &str,
+    required_permission: &str,
+    target: Option<&TargetResource>,
+) -> TemperaResult<AuthorizedContext> {
+    let auth_ctx = match authenticate_session(conn, session_token) {
+        Ok(ctx) => ctx,
+        Err(e) => return Err(e),
+    };
+
+    let user_id = &auth_ctx.user_id;
+    let role = auth_ctx.role;
+
     // 3. Validar existencia del permiso en el catálogo formal
     if !is_valid_permission_id(required_permission) {
-        log_security_denial(conn, &user_id, required_permission, "UNKNOWN_PERMISSION_CODE")?;
+        log_security_denial(conn, user_id, required_permission, "UNKNOWN_PERMISSION_CODE")?;
         return Err(TemperaError::Unauthorized(format!(
             "Acceso denegado: Permiso '{}' desconocido o no registrado en catálogo",
             required_permission
@@ -133,7 +153,7 @@ pub fn authorize_action(
         .unwrap_or(false);
 
     if !has_permission {
-        log_security_denial(conn, &user_id, required_permission, "PERMISSION_NOT_GRANTED_TO_ROLE")?;
+        log_security_denial(conn, user_id, required_permission, "PERMISSION_NOT_GRANTED_TO_ROLE")?;
         return Err(TemperaError::Unauthorized(format!(
             "Acceso denegado: El rol '{}' no tiene concedido el permiso '{}'",
             role.as_str(),
@@ -199,13 +219,7 @@ pub fn authorize_action(
         }
     }
 
-    Ok(AuthorizedContext {
-        session_id,
-        user_id,
-        username: current_username,
-        role,
-        authorization_version: auth_version,
-    })
+    Ok(auth_ctx)
 }
 
 /// Registra de forma inmutable un intento de acceso denegado en audit_trail con SHA-256.
