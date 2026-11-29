@@ -7,7 +7,7 @@ use uuid::Uuid;
 use crate::error::{TemperaError, TemperaResult};
 
 #[cfg(windows)]
-mod windows_security {
+pub mod windows_security {
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
 
@@ -17,6 +17,13 @@ mod windows_security {
     type LPCWSTR = *const u16;
     type PSECURITY_DESCRIPTOR = *mut std::ffi::c_void;
     type PACL = *mut std::ffi::c_void;
+
+    #[repr(C)]
+    pub struct SECURITY_ATTRIBUTES {
+        pub nLength: DWORD,
+        pub lpSecurityDescriptor: LPVOID,
+        pub bInheritHandle: BOOL,
+    }
 
     const SDDL_REVISION_1: DWORD = 1;
     const SE_FILE_OBJECT: DWORD = 1;
@@ -53,16 +60,64 @@ mod windows_security {
     #[link(name = "kernel32")]
     extern "system" {
         fn LocalFree(hMem: LPVOID) -> LPVOID;
+        fn CreateDirectoryW(
+            lpPathName: LPCWSTR,
+            lpSecurityAttributes: *mut SECURITY_ATTRIBUTES,
+        ) -> BOOL;
+        fn GetLastError() -> DWORD;
+    }
+
+    // SDDL: DACL protegida (D:P) sin herencia de %TEMP%, con Full Access (FA),
+    // Object Inherit (OI) y Container Inherit (CI) exclusivamente para:
+    // - Propietario / Usuario actual (OW): Corresponde al SID de derechos del propietario
+    //   (Owner Rights SID S-1-3-4, introducido en Windows Vista para restringir o conceder derechos
+    //   al usuario que crea/posee el objeto).
+    // - SYSTEM local (SY = S-1-5-18)
+    // - Administradores integrados (BA = S-1-5-32-544)
+    const SDDL_RESTRICTIVE: &str = "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0";
+
+    /// Crea un directorio de forma 100% atómica aplicando el descriptor de seguridad restrictivo
+    /// desde la llamada CreateDirectoryW, garantizando cero ventana de exposición de permisos heredados.
+    pub fn create_dir_with_restrictive_acl(path: &Path) -> Result<(), String> {
+        let path_w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let sddl: Vec<u16> = SDDL_RESTRICTIVE.encode_utf16().collect();
+
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err("Falló ConvertStringSecurityDescriptorToSecurityDescriptorW al parsear SDDL".to_string());
+        }
+
+        let mut sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as DWORD,
+            lpSecurityDescriptor: sd as LPVOID,
+            bInheritHandle: 0,
+        };
+
+        let created = unsafe { CreateDirectoryW(path_w.as_ptr(), &mut sa) };
+        let err = unsafe { GetLastError() };
+
+        unsafe {
+            LocalFree(sd as LPVOID);
+        }
+
+        if created != 0 {
+            Ok(())
+        } else {
+            Err(format!("CreateDirectoryW falló con código {}", err))
+        }
     }
 
     pub fn set_restrictive_acl_windows(path: &Path) -> Result<(), String> {
         let path_w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        // SDDL: DACL protegida (D:P) sin herencia de %TEMP%, con Full Access (FA),
-        // Object Inherit (OI) y Container Inherit (CI) exclusivamente para:
-        // - Propietario / Usuario actual (OW)
-        // - SYSTEM local (SY)
-        // - Administradores integrados (BA)
-        let sddl: Vec<u16> = "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0".encode_utf16().collect();
+        let sddl: Vec<u16> = SDDL_RESTRICTIVE.encode_utf16().collect();
 
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         let ok = unsafe {
@@ -181,19 +236,97 @@ pub mod test_hooks {
     }
 }
 
-/// Guard RAII para garantizar la limpieza atómica de archivos temporales de verificación
+/// Adquiere un bloqueo exclusivo por ejecución sobre el archivo `verify.lock` dentro del directorio temporal.
+/// En Unix: Aplica `flock(LOCK_EX | LOCK_NB)` consultivo no bloqueante.
+/// En Windows: Abre el descriptor con `share_mode = 0` (exclusivo total, sin compartir lectura, escritura ni eliminación).
+pub(crate) fn acquire_verification_lock(lock_path: &Path) -> TemperaResult<File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.share_mode(0); // Exclusividad estricta en Windows (rechaza share read, write y delete)
+    }
+
+    let file = opts.open(lock_path).map_err(|e| {
+        TemperaError::Conflict(format!("No fue posible crear el bloqueo de verificación temporal: {}", e))
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if ret != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(TemperaError::Conflict(format!(
+                "Conflicto adquiriendo bloqueo exclusivo de verificación: {}",
+                err
+            )));
+        }
+    }
+
+    Ok(file)
+}
+
+/// Intenta adquirir el bloqueo exclusivo sobre un `verify.lock` existente sin bloquear.
+/// Si retorna `None`, indica que otra verificación activa posee el bloqueo.
+pub(crate) fn try_acquire_cleanup_lock(lock_path: &Path) -> Option<File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true);
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // En Windows, share_mode = 0 exige exclusividad total.
+        // Si otro proceso tiene el lockfile abierto, CreateFileW falla con ERROR_SHARING_VIOLATION.
+        opts.share_mode(0);
+    }
+
+    let file = opts.open(lock_path).ok()?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if ret != 0 {
+            // El descriptor está bloqueado activamente por otro proceso
+            return None;
+        }
+    }
+
+    Some(file)
+}
+
+/// Guard RAII para garantizar la propiedad exclusiva y limpieza atómica de archivos temporales de verificación
 pub struct TempVerificationGuard {
     dir: std::path::PathBuf,
     file: std::path::PathBuf,
     file_handle: Option<File>,
+    lock_path: std::path::PathBuf,
+    lock_file: Option<File>,
 }
 
 impl TempVerificationGuard {
-    pub fn new(dir: std::path::PathBuf, file: std::path::PathBuf, file_handle: File) -> Self {
+    pub fn new(
+        dir: std::path::PathBuf,
+        file: std::path::PathBuf,
+        file_handle: File,
+        lock_path: std::path::PathBuf,
+        lock_file: File,
+    ) -> Self {
         Self {
             dir,
             file,
             file_handle: Some(file_handle),
+            lock_path,
+            lock_file: Some(lock_file),
         }
     }
 
@@ -210,16 +343,32 @@ impl TempVerificationGuard {
     pub fn file_path(&self) -> &Path {
         &self.file
     }
+
+    pub fn lock_path(&self) -> &Path {
+        &self.lock_path
+    }
+
+    /// Método para pruebas: libera el descriptor del lockfile simulando una terminación abrupta o liberación de lock
+    #[cfg(test)]
+    pub fn release_lock_for_test(&mut self) {
+        self.lock_file.take();
+    }
 }
 
 impl Drop for TempVerificationGuard {
     fn drop(&mut self) {
-        // 1. Asegurar que el descriptor de archivo temporal esté 100% cerrado antes de eliminarlo
+        // 1. Asegurar que el descriptor de archivo temporal esté cerrado antes de eliminarlo
         self.file_handle.take();
 
-        // 2. Eliminar archivo temporal
         if self.file.exists() {
             let _ = std::fs::remove_file(&self.file);
+        }
+
+        // 2. Cerrar y liberar el bloqueo exclusivo sobre el directorio
+        self.lock_file.take();
+
+        if self.lock_path.exists() {
+            let _ = std::fs::remove_file(&self.lock_path);
         }
 
         // 3. Eliminar directorio temporal privado
@@ -231,35 +380,132 @@ impl Drop for TempVerificationGuard {
 
 /// Limpia directorios temporales de verificación residuales o huérfanos dejados por caídas
 /// abruptas previas del proceso (ej. SIGKILL, corte de energía, terminación forzada).
-/// Solo elimina directorios creados hace más de 15 minutos para garantizar que no interfiera
-/// con verificaciones activas en curso.
+///
+/// CRITERIOS DE SEGURIDAD ESTRICTOS:
+/// 1. Nunca sigue enlaces simbólicos ni puntos de reanálisis (reparse points).
+/// 2. Nunca elimina un directorio temporal activo: comprueba y adquiere el bloqueo exclusivo
+///    `verify.lock`. Si el bloqueo está activo, el directorio se preserva incondicionalmente,
+///    incluso si su marca de tiempo supera los 15 minutos.
+/// 3. Si `verify.lock` no existe (ej. directorios heredados o interrumpidos antes de crear el lock),
+///    solo se elimina si su antigüedad supera los 15 minutos.
+/// 4. Re-verifica la identidad del directorio antes de su eliminación para impedir carreras de sustitución.
+/// 5. La adquisición de bloqueo garantiza exclusión mutua frente a limpiezas concurrentes.
 pub fn cleanup_stale_verification_temps() -> TemperaResult<usize> {
     let temp_root = std::env::temp_dir();
     let mut cleaned = 0;
     let now = std::time::SystemTime::now();
     let stale_threshold = std::time::Duration::from_secs(900); // 15 minutos
 
-    if let Ok(entries) = std::fs::read_dir(&temp_root) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if name.starts_with("tempera_backup_verify_") {
-                        if let Ok(meta) = entry.metadata() {
-                            if let Ok(modified) = meta.modified() {
-                                if let Ok(age) = now.duration_since(modified) {
-                                    if age > stale_threshold {
-                                        let _ = std::fs::remove_dir_all(&path);
-                                        cleaned += 1;
-                                    }
-                                }
-                            }
-                        }
+    let entries = match std::fs::read_dir(&temp_root) {
+        Ok(e) => e,
+        Err(_) => return Ok(0),
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+
+        // 1. Validar metadatos inmediatos sin seguir enlaces
+        let sym_meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+
+        if sym_meta.file_type().is_symlink() {
+            continue; // Rechazar y no seguir symlinks
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x00000400;
+            if (sym_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                continue; // Rechazar y no seguir reparse points
+            }
+        }
+
+        if !sym_meta.is_dir() {
+            continue;
+        }
+
+        let name = match path.file_name().and_then(|n| n.to_str()) {
+            Some(n) => n,
+            None => continue,
+        };
+
+        if !name.starts_with("tempera_backup_verify_") {
+            continue;
+        }
+
+        #[cfg(unix)]
+        let initial_dir_ident = {
+            use std::os::unix::fs::MetadataExt;
+            (sym_meta.dev(), sym_meta.ino())
+        };
+
+        #[cfg(windows)]
+        let initial_dir_ident = {
+            use std::os::windows::fs::MetadataExt;
+            (sym_meta.volume_serial_number(), sym_meta.file_index())
+        };
+
+        let lock_path = path.join("verify.lock");
+        let should_delete = if lock_path.exists() {
+            // Caso con archivo de bloqueo: Intentar adquirir el lock exclusivo sin bloquear
+            if let Some(lock_handle) = try_acquire_cleanup_lock(&lock_path) {
+                // Lock adquirido con éxito: El proceso original terminó/cayó y liberó el lock
+                // Liberar el descriptor antes de eliminar para compatibilidad con Windows
+                drop(lock_handle);
+                true
+            } else {
+                // Lock en uso activo: NO eliminar bajo ninguna circunstancia, incluso si > 15 min
+                false
+            }
+        } else {
+            // Caso sin archivo de bloqueo: Solo limpiar si supera el umbral de 15 minutos
+            if let Ok(modified) = sym_meta.modified() {
+                if let Ok(age) = now.duration_since(modified) {
+                    age > stale_threshold
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+
+        if should_delete {
+            // Re-verificar identidad antes de eliminar para prevenir TOCTOU
+            if let Ok(current_meta) = std::fs::symlink_metadata(&path) {
+                if current_meta.file_type().is_symlink() {
+                    continue;
+                }
+
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if (current_meta.dev(), current_meta.ino()) != initial_dir_ident {
+                        continue;
                     }
+                }
+
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    if (current_meta.volume_serial_number(), current_meta.file_index()) != initial_dir_ident {
+                        continue;
+                    }
+                }
+
+                if lock_path.exists() {
+                    let _ = std::fs::remove_file(&lock_path);
+                }
+                if std::fs::remove_dir_all(&path).is_ok() {
+                    cleaned += 1;
                 }
             }
         }
     }
+
     Ok(cleaned)
 }
 
@@ -496,20 +742,30 @@ pub fn verify_backup_integrity(backup_file_path: &Path) -> TemperaResult<bool> {
     #[cfg(test)]
     test_hooks::trigger_post_open(backup_file_path);
 
-    // 4. Crear directorio temporal privado con permisos restrictivos (0o700 en Unix, DACL protegida en Windows)
+    // 4. Crear directorio temporal privado con permisos restrictivos (0o700 en Unix, DACL protegida atómica en Windows)
     let temp_dir = std::env::temp_dir().join(format!("tempera_backup_verify_{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&temp_dir)?;
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&temp_dir, std::fs::Permissions::from_mode(0o700));
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(&temp_dir)?;
     }
 
     #[cfg(windows)]
     {
-        let _ = windows_security::set_restrictive_acl_windows(&temp_dir);
+        windows_security::create_dir_with_restrictive_acl(&temp_dir).map_err(|e| {
+            TemperaError::Unauthorized(format!("Error creando directorio temporal seguro en Windows: {}", e))
+        })?;
     }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::fs::create_dir(&temp_dir)?;
+    }
+
+    // 4.1. Adquirir inmediatamente el lockfile exclusivo de la verificación en curso
+    let lock_path = temp_dir.join("verify.lock");
+    let lock_file = acquire_verification_lock(&lock_path)?;
 
     // 5. Crear archivo temporal privado y exclusivo
     let temp_file_path = temp_dir.join(format!("isolated_verify_{}.db", Uuid::new_v4()));
@@ -534,8 +790,8 @@ pub fn verify_backup_integrity(backup_file_path: &Path) -> TemperaResult<bool> {
         TemperaError::Database(rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
     })?;
 
-    // Instanciar guardián RAII que toma posesión del handle temporal y garantiza limpieza atómica
-    let mut guard = TempVerificationGuard::new(temp_dir, temp_file_path.clone(), temp_file);
+    // Instanciar guardián RAII que toma posesión de los handles y garantiza exclusión mutua y limpieza atómica
+    let mut guard = TempVerificationGuard::new(temp_dir, temp_file_path.clone(), temp_file, lock_path, lock_file);
 
     // 6. Pasada 1: Copiar bloques y calcular hash SHA-256 en vuelo
     let mut buffer = [0u8; 65536];
@@ -614,15 +870,61 @@ pub fn verify_backup_integrity(backup_file_path: &Path) -> TemperaResult<bool> {
     }
 
     // 9. Re-validación de identidad del archivo en la ruta de disco (detección de sustitución de inodo/file_index)
-    let current_path_meta = std::fs::symlink_metadata(backup_file_path).map_err(|e| {
+    // 9.1. Comprobar que la entrada en disco no sea un symlink ni reparse point
+    let current_sym_meta = std::fs::symlink_metadata(backup_file_path).map_err(|e| {
         TemperaError::Conflict(format!("El archivo fuente en disco fue eliminado o sustituido: {}", e))
     })?;
+
+    if current_sym_meta.file_type().is_symlink() {
+        return Err(TemperaError::Conflict(
+            "El archivo en la ruta original fue sustituido por un enlace simbólico durante la verificación".into(),
+        ));
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x00000400;
+        if (current_sym_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(TemperaError::Conflict(
+                "El archivo en la ruta original fue sustituido por un punto de reanálisis durante la verificación".into(),
+            ));
+        }
+    }
+
+    if !current_sym_meta.is_file() {
+        return Err(TemperaError::Conflict(
+            "El archivo en la ruta original ya no es un archivo regular".into(),
+        ));
+    }
+
+    // 9.2. Apertura independiente y segura para comprobar la identidad real del descriptor en disco
+    let recheck_file = open_backup_source_file(backup_file_path).map_err(|e| {
+        TemperaError::Conflict(format!("Error re-abriendo el archivo fuente para comprobación de identidad: {}", e))
+    })?;
+
+    let recheck_meta = recheck_file.metadata().map_err(|e| {
+        TemperaError::Conflict(format!("Error leyendo metadatos del descriptor re-abierto: {}", e))
+    })?;
+
+    if !recheck_meta.file_type().is_file() {
+        return Err(TemperaError::Conflict(
+            "El descriptor re-abierto no corresponde a un archivo regular".into(),
+        ));
+    }
+
+    #[cfg(windows)]
+    if recheck_meta.file_type().is_symlink() {
+        return Err(TemperaError::Conflict(
+            "El descriptor re-abierto corresponde a un enlace simbólico o punto de reanálisis".into(),
+        ));
+    }
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let current_path_ident = (current_path_meta.dev(), current_path_meta.ino());
-        if current_path_ident != initial_path_ident {
+        let recheck_ident = (recheck_meta.dev(), recheck_meta.ino());
+        if recheck_ident != initial_path_ident {
             return Err(TemperaError::Conflict(
                 "El archivo en la ruta original fue sustituido en disco durante la verificación".into(),
             ));
@@ -632,13 +934,15 @@ pub fn verify_backup_integrity(backup_file_path: &Path) -> TemperaResult<bool> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        let current_path_ident = (current_path_meta.volume_serial_number(), current_path_meta.file_index());
-        if current_path_ident != initial_path_ident {
+        let recheck_ident = (recheck_meta.volume_serial_number(), recheck_meta.file_index());
+        if recheck_ident != initial_path_ident {
             return Err(TemperaError::Conflict(
                 "El archivo en la ruta original fue sustituido en disco durante la verificación".into(),
             ));
         }
     }
+
+    drop(recheck_file);
 
     // 10. Cerrar descriptores de escritura y origen antes de abrir SQLite
     guard.close_file_handle();

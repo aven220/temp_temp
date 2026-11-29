@@ -2,7 +2,7 @@ name: Compilación del Instalador de Windows (TEMPERA)
 
 on:
   push:
-    branches: [ main, develop ]
+    branches: [ main, develop, "fix/**", "feature/**" ]
   workflow_dispatch:
 
 jobs:
@@ -51,7 +51,12 @@ jobs:
       - name: Pruebas unitarias nativas de Rust y SQLite
         run: |
           cd src-tauri
-          cargo test
+          cargo test --verbose
+
+      - name: Compilación Release del Backend de Rust
+        run: |
+          cd src-tauri
+          cargo build --release --verbose
 
       - name: Compilar Frontend y Empaquetar Instalador NSIS con Tauri 2
         run: npm run tauri:build

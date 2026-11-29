@@ -381,4 +381,405 @@ mod tests {
         // Limpieza manual de la carpeta del test
         let _ = std::fs::remove_dir_all(&recent_dir);
     }
+
+    // =========================================================================
+    // PRUEBAS DE IDENTIDAD REAL DEL ARCHIVO EN DISCO (PROMPT 03B.4F - SECCIÓN 4)
+    // =========================================================================
+
+    /// 10. test_identity_1_path_substituted_by_another_regular_file:
+    /// Demostrar que si la ruta en disco es sustituida por otro archivo regular tras la apertura,
+    /// la comprobación independiente post-copia detecta la discrepancia de inodo/file_index
+    /// y rechaza la verificación con error Conflict.
+    #[test]
+    fn test_identity_1_path_substituted_by_another_regular_file() {
+        let _lock = TEST_SERIAL_MUTEX.lock().unwrap();
+        test_hooks::clear_all_hooks();
+
+        let test_dir = std::env::temp_dir().join(format!("tempera_test_id1_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&test_dir).unwrap();
+
+        let db_path = test_dir.join("backup_orig.db");
+        create_test_sqlite_backup(&db_path);
+
+        test_hooks::set_post_open_hook(move |path| {
+            // Eliminar archivo original y crear otro archivo regular con nuevo inodo
+            let _ = std::fs::remove_file(path);
+            let mut f = File::create(path).unwrap();
+            f.write_all(b"BRAND_NEW_REGULAR_FILE_NEW_INODE").unwrap();
+            f.flush().unwrap();
+        });
+
+        let res = verify_backup_integrity(&db_path);
+        test_hooks::clear_all_hooks();
+
+        assert!(res.is_err(), "La sustitución por otro archivo regular debe ser detectada");
+        match res.unwrap_err() {
+            TemperaError::Conflict(msg) => {
+                assert!(msg.contains("sustituido") || msg.contains("modificado"), "Mensaje de conflicto esperado: {}", msg);
+            }
+            other => panic!("Tipo de error inesperado: {:?}", other),
+        }
+
+        assert_no_temp_leak(&test_dir);
+    }
+
+    /// 11. test_identity_2_path_substituted_by_symlink:
+    /// Demostrar que si la ruta en disco es sustituida por un enlace simbólico tras la apertura inicial,
+    /// la comprobación independiente post-copia (sin seguimiento) rechaza el enlace con error Conflict.
+    #[test]
+    fn test_identity_2_path_substituted_by_symlink() {
+        let _lock = TEST_SERIAL_MUTEX.lock().unwrap();
+        test_hooks::clear_all_hooks();
+
+        let test_dir = std::env::temp_dir().join(format!("tempera_test_id2_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&test_dir).unwrap();
+
+        let db_path = test_dir.join("backup_sym.db");
+        create_test_sqlite_backup(&db_path);
+
+        let target_file = test_dir.join("some_other_target.db");
+        create_test_sqlite_backup(&target_file);
+
+        #[cfg(unix)]
+        {
+            test_hooks::set_post_open_hook(move |path| {
+                let _ = std::fs::remove_file(path);
+                let target = path.parent().unwrap().join("some_other_target.db");
+                std::os::unix::fs::symlink(&target, path).unwrap();
+            });
+
+            let res = verify_backup_integrity(&db_path);
+            test_hooks::clear_all_hooks();
+
+            assert!(res.is_err(), "La sustitución post-apertura por enlace simbólico debe ser rechazada");
+            match res.unwrap_err() {
+                TemperaError::Conflict(msg) => {
+                    assert!(msg.contains("enlace simbólico") || msg.contains("sustituido"), "Mensaje esperado: {}", msg);
+                }
+                TemperaError::Unauthorized(msg) => {
+                    assert!(msg.contains("enlace simbólico"), "Mensaje de unauthorized esperado: {}", msg);
+                }
+                other => panic!("Error inesperado ante sustitución por symlink: {:?}", other),
+            }
+        }
+
+        test_hooks::clear_all_hooks();
+        assert_no_temp_leak(&test_dir);
+    }
+
+    /// 12. test_identity_3_path_renamed_after_open:
+    /// Demostrar que si el archivo original es renombrado o movido tras la apertura (desapareciendo de la ruta),
+    /// la re-apertura independiente de comprobación detecta la desaparición y aborta con error Conflict.
+    #[test]
+    fn test_identity_3_path_renamed_after_open() {
+        let _lock = TEST_SERIAL_MUTEX.lock().unwrap();
+        test_hooks::clear_all_hooks();
+
+        let test_dir = std::env::temp_dir().join(format!("tempera_test_id3_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&test_dir).unwrap();
+
+        let db_path = test_dir.join("backup_renamed.db");
+        create_test_sqlite_backup(&db_path);
+
+        test_hooks::set_post_open_hook(move |path| {
+            let moved_path = path.parent().unwrap().join("backup_renamed.db.moved");
+            std::fs::rename(path, &moved_path).unwrap();
+        });
+
+        let res = verify_backup_integrity(&db_path);
+        test_hooks::clear_all_hooks();
+
+        assert!(res.is_err(), "El renombrado del archivo en disco debe abortar la verificación");
+        match res.unwrap_err() {
+            TemperaError::Conflict(msg) => {
+                assert!(msg.contains("eliminado") || msg.contains("sustituido") || msg.contains("accesible"), "Mensaje: {}", msg);
+            }
+            TemperaError::NotFound(_) => {}
+            other => panic!("Error inesperado ante archivo renombrado: {:?}", other),
+        }
+
+        assert_no_temp_leak(&test_dir);
+    }
+
+    /// 13. test_identity_4_descriptor_retained_while_directory_entry_changes:
+    /// Demostrar que la conservación del descriptor original abierto mientras la entrada del directorio cambia
+    /// no engaña a la comprobación de identidad: la verificación compara el descriptor original contra
+    /// un descriptor obtenido de la ruta en disco.
+    #[test]
+    fn test_identity_4_descriptor_retained_while_directory_entry_changes() {
+        let _lock = TEST_SERIAL_MUTEX.lock().unwrap();
+        test_hooks::clear_all_hooks();
+
+        let test_dir = std::env::temp_dir().join(format!("tempera_test_id4_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&test_dir).unwrap();
+
+        let db_path = test_dir.join("backup_entry_swap.db");
+        create_test_sqlite_backup(&db_path);
+
+        test_hooks::set_post_open_hook(move |path| {
+            // El descriptor `src_file` está abierto apuntando al archivo original en este punto.
+            // Ahora desenlazamos el archivo de la ruta y creamos uno diferente en su lugar.
+            let _ = std::fs::remove_file(path);
+            let mut f2 = File::create(path).unwrap();
+            f2.write_all(b"REPLACED_DIRECTORY_ENTRY_DIFFERENT_INODE").unwrap();
+            f2.flush().unwrap();
+        });
+
+        let res = verify_backup_integrity(&db_path);
+        test_hooks::clear_all_hooks();
+
+        assert!(res.is_err(), "El cambio de entrada de directorio debe ser detectado");
+        match res.unwrap_err() {
+            TemperaError::Conflict(msg) => {
+                assert!(msg.contains("sustituido"), "Debe reportar sustitución: {}", msg);
+            }
+            other => panic!("Error inesperado: {:?}", other),
+        }
+
+        assert_no_temp_leak(&test_dir);
+    }
+
+    // =========================================================================
+    // PRUEBAS DE LIMPIEZA Y EXCLUSIÓN MUTUA DE TEMPORALES (PROMPT 03B.4F - SECCIÓN 6)
+    // =========================================================================
+
+    /// 14. test_cleanup_1_active_temp_older_than_15_mins_preserved:
+    /// Prueba 1 de Sección 6: Demostrar que un directorio temporal activo con bloqueo verify.lock
+    /// no es eliminado aunque su marca de tiempo de modificación supere los 15 minutos (ej. 2 horas).
+    #[test]
+    fn test_cleanup_1_active_temp_older_than_15_mins_preserved() {
+        let _lock = TEST_SERIAL_MUTEX.lock().unwrap();
+        test_hooks::clear_all_hooks();
+
+        let temp_root = std::env::temp_dir();
+        let active_name = format!("tempera_backup_verify_test_active_{}", Uuid::new_v4());
+        let active_dir = temp_root.join(&active_name);
+        std::fs::create_dir_all(&active_dir).unwrap();
+
+        // Crear el archivo de bloqueo y mantener el descriptor abierto con lock activo
+        let lock_path = active_dir.join("verify.lock");
+        let lock_file = crate::db::backup::acquire_verification_lock(&lock_path)
+            .expect("Debe adquirir el bloqueo exclusivo");
+
+        // Simular antigüedad superior a 15 minutos (ej. 7200 segundos = 2 horas en el pasado)
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            let c_path = CString::new(active_dir.to_str().unwrap()).unwrap();
+            let old_time = libc::timeval {
+                tv_sec: unsafe { libc::time(std::ptr::null_mut()) } - 7200,
+                tv_usec: 0,
+            };
+            let times = [old_time, old_time];
+            unsafe {
+                libc::utimes(c_path.as_ptr(), times.as_ptr());
+            }
+        }
+
+        // Ejecutar rutina de limpieza
+        let cleaned = cleanup_stale_verification_temps().unwrap();
+        log::info!("Limpiados en test_cleanup_1: {}", cleaned);
+
+        // La verificación activa DEBE CONSERVARSE incondicionalmente
+        assert!(active_dir.exists(), "El directorio temporal activo no debe eliminarse a pesar de tener > 15 minutos");
+        assert!(lock_path.exists(), "El lockfile debe preservarse mientras esté activo");
+
+        // Liberar el bloqueo y limpiar
+        drop(lock_file);
+        let _ = std::fs::remove_file(&lock_path);
+        let _ = std::fs::remove_dir_all(&active_dir);
+    }
+
+    /// 15. test_cleanup_2_abandoned_temp_with_released_lock_deleted:
+    /// Prueba 2 de Sección 6: Demostrar que un directorio temporal abandonado (con bloqueo verify.lock
+    /// liberado tras la finalización o caída del proceso) es eliminado de forma segura por el limpiador.
+    #[test]
+    fn test_cleanup_2_abandoned_temp_with_released_lock_deleted() {
+        let _lock = TEST_SERIAL_MUTEX.lock().unwrap();
+        test_hooks::clear_all_hooks();
+
+        let temp_root = std::env::temp_dir();
+        let abandoned_name = format!("tempera_backup_verify_test_abandoned_{}", Uuid::new_v4());
+        let abandoned_dir = temp_root.join(&abandoned_name);
+        std::fs::create_dir_all(&abandoned_dir).unwrap();
+
+        // Crear lockfile y cerrarlo/liberarlo inmediatamente (simula proceso terminado)
+        let lock_path = abandoned_dir.join("verify.lock");
+        {
+            let _f = crate::db::backup::acquire_verification_lock(&lock_path)
+                .expect("Debe crear lockfile");
+            // Se cierra el descriptor al salir del scope -> lock liberado
+        }
+
+        // Crear archivo de datos residual
+        let dummy_db = abandoned_dir.join("isolated_verify_test.db");
+        std::fs::write(&dummy_db, b"STALE_ORPHAN_DATA").unwrap();
+
+        // Ejecutar rutina de limpieza
+        let cleaned = cleanup_stale_verification_temps().unwrap();
+        assert!(cleaned >= 1, "Debe haber limpiado al menos el directorio abandonado");
+
+        // El directorio abandonado DEBE HABER SIDO ELIMINADO
+        assert!(!abandoned_dir.exists(), "El directorio abandonado con lock liberado debe ser eliminado");
+    }
+
+    /// 16. test_cleanup_3_concurrent_cleanup_mutual_exclusion:
+    /// Prueba 3 de Sección 6: Demostrar que dos procesos/hilos que intentan limpiar simultáneamente
+    /// el mismo temporal abandonado no producen eliminaciones concurrentes inseguras ni pánicos.
+    #[test]
+    fn test_cleanup_3_concurrent_cleanup_mutual_exclusion() {
+        let _lock = TEST_SERIAL_MUTEX.lock().unwrap();
+        test_hooks::clear_all_hooks();
+
+        let temp_root = std::env::temp_dir();
+        let conc_name = format!("tempera_backup_verify_test_conc_clean_{}", Uuid::new_v4());
+        let conc_dir = temp_root.join(&conc_name);
+        std::fs::create_dir_all(&conc_dir).unwrap();
+
+        let lock_path = conc_dir.join("verify.lock");
+        {
+            let _f = crate::db::backup::acquire_verification_lock(&lock_path).unwrap();
+        }
+
+        // Lanzar dos hilos concurrentes que ejecutan cleanup_stale_verification_temps
+        let handle1 = std::thread::spawn(|| cleanup_stale_verification_temps());
+        let handle2 = std::thread::spawn(|| cleanup_stale_verification_temps());
+
+        let res1 = handle1.join().unwrap();
+        let res2 = handle2.join().unwrap();
+
+        assert!(res1.is_ok(), "El hilo 1 de limpieza debe completar satisfactoriamente");
+        assert!(res2.is_ok(), "El hilo 2 de limpieza debe completar satisfactoriamente");
+
+        // El directorio debe haber sido eliminado limpiamente
+        assert!(!conc_dir.exists(), "El directorio debe eliminarse limpiamente sin carreras");
+    }
+
+    /// 17. test_cleanup_4_unexpected_termination_recovery:
+    /// Prueba 4 de Sección 6: Demostrar que la terminación inesperada del proceso propietario
+    /// (simulando omisión de Drop y liberación forzada por el kernel) permite que el siguiente ciclo
+    /// de limpieza recupere y elimine el temporal abandonado.
+    #[test]
+    fn test_cleanup_4_unexpected_termination_recovery() {
+        let _lock = TEST_SERIAL_MUTEX.lock().unwrap();
+        test_hooks::clear_all_hooks();
+
+        let temp_root = std::env::temp_dir();
+        let crash_name = format!("tempera_backup_verify_test_crashed_{}", Uuid::new_v4());
+        let crash_dir = temp_root.join(&crash_name);
+        std::fs::create_dir_all(&crash_dir).unwrap();
+
+        let lock_path = crash_dir.join("verify.lock");
+        let lock_file = crate::db::backup::acquire_verification_lock(&lock_path).unwrap();
+
+        let temp_file_path = crash_dir.join("temp.db");
+        let temp_file = File::create(&temp_file_path).unwrap();
+
+        let mut guard = crate::db::backup::TempVerificationGuard::new(
+            crash_dir.clone(),
+            temp_file_path,
+            temp_file,
+            lock_path,
+            lock_file,
+        );
+
+        // Simular terminación abrupta: liberar descriptor de lock (como hace el kernel al morir el proceso)
+        // y olvidar el guard con std::mem::forget para que no se ejecute el drop normal
+        guard.release_lock_for_test();
+        std::mem::forget(guard);
+
+        // El directorio aún existe en disco
+        assert!(crash_dir.exists());
+
+        // La siguiente ejecución de limpieza debe recuperar y podar el temporal
+        let cleaned = cleanup_stale_verification_temps().unwrap();
+        assert!(cleaned >= 1, "Debe haber limpiado el directorio dejado por el proceso terminado abruptamente");
+        assert!(!crash_dir.exists(), "El directorio huérfano debió ser eliminado");
+    }
+
+    /// 18. test_cleanup_5_symlink_or_reparse_point_rejected:
+    /// Prueba 5 de Sección 6: Demostrar que si un directorio temporal es sustituido por un enlace simbólico
+    /// o punto de reanálisis, la limpieza lo rechaza y NUNCA sigue el enlace ni elimina el contenido objetivo.
+    #[test]
+    fn test_cleanup_5_symlink_or_reparse_point_rejected() {
+        let _lock = TEST_SERIAL_MUTEX.lock().unwrap();
+        test_hooks::clear_all_hooks();
+
+        let temp_root = std::env::temp_dir();
+
+        // 1. Crear un directorio objetivo legítimo fuera de la estructura temporal
+        let target_dir = temp_root.join(format!("tempera_protected_data_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let canary_file = target_dir.join("critical_canary.txt");
+        std::fs::write(&canary_file, b"CANARY_MUST_NOT_BE_DELETED").unwrap();
+
+        #[cfg(unix)]
+        {
+            // 2. Crear un enlace simbólico en temp_root que aparente ser un directorio de verificación
+            let symlink_name = format!("tempera_backup_verify_symlink_attack_{}", Uuid::new_v4());
+            let symlink_path = temp_root.join(&symlink_name);
+            std::os::unix::fs::symlink(&target_dir, &symlink_path).unwrap();
+
+            // 3. Ejecutar limpieza
+            let _ = cleanup_stale_verification_temps();
+
+            // 4. Verificar que el objetivo legítimo NO FUE TOCADO
+            assert!(target_dir.exists(), "El directorio objetivo nunca debe ser eliminado");
+            assert!(canary_file.exists(), "El archivo canario en el objetivo no debe ser eliminado");
+
+            // Limpiar el enlace simbólico de la prueba
+            let _ = std::fs::remove_file(&symlink_path);
+        }
+
+        let _ = std::fs::remove_file(&canary_file);
+        let _ = std::fs::remove_dir_all(&target_dir);
+    }
+
+    // =========================================================================
+    // PRUEBAS DE SEMÁNTICA DE BLOQUEOS Y DOS PASADAS (PROMPT 03B.4F - SECCIÓN 3)
+    // =========================================================================
+
+    /// 19. test_locking_two_pass_detects_out_of_band_modification:
+    /// Demostrar que la verificación criptográfica de dos pasadas (Two-Pass SHA-256)
+    /// detecta cualquier escritura out-of-band (ej. vía sección de memoria mapeada o escritor
+    /// no cooperativo en Unix) producida durante la copia de bloques, abortando de forma segura con Conflict.
+    #[test]
+    fn test_locking_two_pass_detects_out_of_band_modification() {
+        let _lock = TEST_SERIAL_MUTEX.lock().unwrap();
+        test_hooks::clear_all_hooks();
+
+        let test_dir = std::env::temp_dir().join(format!("tempera_test_twopass_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&test_dir).unwrap();
+
+        let db_path = test_dir.join("backup_twopass.db");
+        create_test_sqlite_backup(&db_path);
+
+        let mutated = Arc::new(AtomicBool::new(false));
+        let mutated_clone = mutated.clone();
+
+        test_hooks::set_mid_copy_hook(move |path| {
+            if !mutated_clone.swap(true, Ordering::SeqCst) {
+                // Simular mutación out-of-band (modificar 16 bytes a mitad del archivo sin alterar longitud)
+                use std::io::Seek;
+                if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(path) {
+                    let _ = f.seek(std::io::SeekFrom::Start(512));
+                    let _ = f.write_all(b"OUT_OF_BAND_MUTATION_TWO_PASS_CHECK");
+                    let _ = f.flush();
+                }
+            }
+        });
+
+        let res = verify_backup_integrity(&db_path);
+        test_hooks::clear_all_hooks();
+
+        assert!(res.is_err(), "La mutación out-of-band debe ser detectada por two-pass SHA-256");
+        match res.unwrap_err() {
+            TemperaError::Conflict(msg) => {
+                assert!(msg.contains("modificado") || msg.contains("cambiaron"), "Mensaje de conflicto: {}", msg);
+            }
+            other => panic!("Error inesperado: {:?}", other),
+        }
+
+        assert_no_temp_leak(&test_dir);
+    }
 }
