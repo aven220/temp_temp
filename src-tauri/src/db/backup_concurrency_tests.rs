@@ -13,6 +13,10 @@ mod tests {
     // Mutex global para serializar las pruebas de hooks y evitar colisiones entre hilos de cargo test
     static TEST_SERIAL_MUTEX: Mutex<()> = Mutex::new(());
 
+    fn acquire_test_serial_lock() -> std::sync::MutexGuard<'static, ()> {
+        TEST_SERIAL_MUTEX.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Función auxiliar para crear una base de datos SQLite válida y poblada con tablas y datos
     fn create_test_sqlite_backup(path: &Path) {
         let conn = Connection::open(path).expect("Error al crear SQLite de prueba");
@@ -54,7 +58,7 @@ mod tests {
     /// rechaza el enlace sin abrir el archivo objetivo.
     #[test]
     fn test_concurrency_1_substitution_before_open_rejected() {
-        let _lock = TEST_SERIAL_MUTEX.lock().unwrap();
+        let _lock = acquire_test_serial_lock();
         test_hooks::clear_all_hooks();
 
         let test_dir = std::env::temp_dir().join(format!("tempera_test_conc1_{}", Uuid::new_v4()));
@@ -100,7 +104,7 @@ mod tests {
     /// en disco detecta la sustitución y aborta con error Conflict.
     #[test]
     fn test_concurrency_2_name_substitution_after_open_detected() {
-        let _lock = TEST_SERIAL_MUTEX.lock().unwrap();
+        let _lock = acquire_test_serial_lock();
         test_hooks::clear_all_hooks();
 
         let test_dir = std::env::temp_dir().join(format!("tempera_test_conc2_{}", Uuid::new_v4()));
@@ -114,9 +118,10 @@ mod tests {
             let backup_copy = path.parent().unwrap().join("backup_subst.db.swapped");
             let _ = std::fs::rename(path, &backup_copy);
             // Crear un nuevo archivo en la misma ruta con diferente inodo
-            let mut f = File::create(path).unwrap();
-            f.write_all(b"DIFFERENT_INODE_FILE_CONTENT_SUBSTITUTED").unwrap();
-            f.flush().unwrap();
+            if let Ok(mut f) = File::create(path) {
+                let _ = f.write_all(b"DIFFERENT_INODE_FILE_CONTENT_SUBSTITUTED");
+                let _ = f.flush();
+            }
         });
 
         let res = verify_backup_integrity(&db_path);
@@ -141,7 +146,7 @@ mod tests {
     /// y aborta con error Conflict.
     #[test]
     fn test_concurrency_3_content_modification_during_copy_detected() {
-        let _lock = TEST_SERIAL_MUTEX.lock().unwrap();
+        let _lock = acquire_test_serial_lock();
         test_hooks::clear_all_hooks();
 
         let test_dir = std::env::temp_dir().join(format!("tempera_test_conc3_{}", Uuid::new_v4()));
@@ -190,7 +195,7 @@ mod tests {
     /// inmediatamente y rechazado de forma segura.
     #[test]
     fn test_concurrency_4_truncation_during_copy_detected() {
-        let _lock = TEST_SERIAL_MUTEX.lock().unwrap();
+        let _lock = acquire_test_serial_lock();
         test_hooks::clear_all_hooks();
 
         let test_dir = std::env::temp_dir().join(format!("tempera_test_conc4_{}", Uuid::new_v4()));
@@ -235,7 +240,7 @@ mod tests {
     /// por la verificación criptográfica de dos pasadas (two-pass SHA-256) o marca mtime.
     #[test]
     fn test_concurrency_5_same_size_modification_during_copy_detected() {
-        let _lock = TEST_SERIAL_MUTEX.lock().unwrap();
+        let _lock = acquire_test_serial_lock();
         test_hooks::clear_all_hooks();
 
         let test_dir = std::env::temp_dir().join(format!("tempera_test_conc5_{}", Uuid::new_v4()));
@@ -283,7 +288,7 @@ mod tests {
     /// la función aborta de forma segura y el guardián RAII elimina el archivo y directorio temporal.
     #[test]
     fn test_concurrency_6_intentional_copy_failure_cleans_up() {
-        let _lock = TEST_SERIAL_MUTEX.lock().unwrap();
+        let _lock = acquire_test_serial_lock();
         test_hooks::clear_all_hooks();
 
         let test_dir = std::env::temp_dir().join(format!("tempera_test_conc6_{}", Uuid::new_v4()));
@@ -307,7 +312,7 @@ mod tests {
     /// la apertura de SQLite falla limpiamente y la limpieza RAII elimina la copia privada.
     #[test]
     fn test_concurrency_7_sqlite_open_failure_cleans_up() {
-        let _lock = TEST_SERIAL_MUTEX.lock().unwrap();
+        let _lock = acquire_test_serial_lock();
         test_hooks::clear_all_hooks();
 
         let test_dir = std::env::temp_dir().join(format!("tempera_test_conc7_{}", Uuid::new_v4()));
@@ -329,7 +334,7 @@ mod tests {
     /// cierran todos los descriptores y no dejan bloqueos en el archivo fuente.
     #[test]
     fn test_concurrency_8_controlled_early_return_and_handle_cleanup() {
-        let _lock = TEST_SERIAL_MUTEX.lock().unwrap();
+        let _lock = acquire_test_serial_lock();
         test_hooks::clear_all_hooks();
 
         let test_dir = std::env::temp_dir().join(format!("tempera_test_conc8_{}", Uuid::new_v4()));
@@ -361,7 +366,7 @@ mod tests {
     /// elimina de forma segura carpetas residuales antiguas sin interferir con temporales recientes.
     #[test]
     fn test_concurrency_9_orphan_cleanup_and_stale_temps_pruning() {
-        let _lock = TEST_SERIAL_MUTEX.lock().unwrap();
+        let _lock = acquire_test_serial_lock();
         test_hooks::clear_all_hooks();
 
         let temp_root = std::env::temp_dir();
@@ -392,7 +397,7 @@ mod tests {
     /// y rechaza la verificación con error Conflict.
     #[test]
     fn test_identity_1_path_substituted_by_another_regular_file() {
-        let _lock = TEST_SERIAL_MUTEX.lock().unwrap();
+        let _lock = acquire_test_serial_lock();
         test_hooks::clear_all_hooks();
 
         let test_dir = std::env::temp_dir().join(format!("tempera_test_id1_{}", Uuid::new_v4()));
@@ -402,11 +407,15 @@ mod tests {
         create_test_sqlite_backup(&db_path);
 
         test_hooks::set_post_open_hook(move |path| {
-            // Eliminar archivo original y crear otro archivo regular con nuevo inodo
-            let _ = std::fs::remove_file(path);
-            let mut f = File::create(path).unwrap();
-            f.write_all(b"BRAND_NEW_REGULAR_FILE_NEW_INODE").unwrap();
-            f.flush().unwrap();
+            // Desenlazar/mover el archivo original de la ruta y crear otro archivo regular con nuevo inodo
+            let moved = path.parent().unwrap().join(format!("backup_orig_swapped_{}", Uuid::new_v4()));
+            if std::fs::rename(path, &moved).is_err() {
+                let _ = std::fs::remove_file(path);
+            }
+            if let Ok(mut f) = File::create(path) {
+                let _ = f.write_all(b"BRAND_NEW_REGULAR_FILE_NEW_INODE");
+                let _ = f.flush();
+            }
         });
 
         let res = verify_backup_integrity(&db_path);
@@ -428,7 +437,7 @@ mod tests {
     /// la comprobación independiente post-copia (sin seguimiento) rechaza el enlace con error Conflict.
     #[test]
     fn test_identity_2_path_substituted_by_symlink() {
-        let _lock = TEST_SERIAL_MUTEX.lock().unwrap();
+        let _lock = acquire_test_serial_lock();
         test_hooks::clear_all_hooks();
 
         let test_dir = std::env::temp_dir().join(format!("tempera_test_id2_{}", Uuid::new_v4()));
@@ -472,7 +481,7 @@ mod tests {
     /// la re-apertura independiente de comprobación detecta la desaparición y aborta con error Conflict.
     #[test]
     fn test_identity_3_path_renamed_after_open() {
-        let _lock = TEST_SERIAL_MUTEX.lock().unwrap();
+        let _lock = acquire_test_serial_lock();
         test_hooks::clear_all_hooks();
 
         let test_dir = std::env::temp_dir().join(format!("tempera_test_id3_{}", Uuid::new_v4()));
@@ -507,7 +516,7 @@ mod tests {
     /// un descriptor obtenido de la ruta en disco.
     #[test]
     fn test_identity_4_descriptor_retained_while_directory_entry_changes() {
-        let _lock = TEST_SERIAL_MUTEX.lock().unwrap();
+        let _lock = acquire_test_serial_lock();
         test_hooks::clear_all_hooks();
 
         let test_dir = std::env::temp_dir().join(format!("tempera_test_id4_{}", Uuid::new_v4()));
@@ -519,10 +528,14 @@ mod tests {
         test_hooks::set_post_open_hook(move |path| {
             // El descriptor `src_file` está abierto apuntando al archivo original en este punto.
             // Ahora desenlazamos el archivo de la ruta y creamos uno diferente en su lugar.
-            let _ = std::fs::remove_file(path);
-            let mut f2 = File::create(path).unwrap();
-            f2.write_all(b"REPLACED_DIRECTORY_ENTRY_DIFFERENT_INODE").unwrap();
-            f2.flush().unwrap();
+            let moved = path.parent().unwrap().join(format!("backup_entry_swapped_{}", Uuid::new_v4()));
+            if std::fs::rename(path, &moved).is_err() {
+                let _ = std::fs::remove_file(path);
+            }
+            if let Ok(mut f2) = File::create(path) {
+                let _ = f2.write_all(b"REPLACED_DIRECTORY_ENTRY_DIFFERENT_INODE");
+                let _ = f2.flush();
+            }
         });
 
         let res = verify_backup_integrity(&db_path);
@@ -548,7 +561,7 @@ mod tests {
     /// no es eliminado aunque su marca de tiempo de modificación supere los 15 minutos (ej. 2 horas).
     #[test]
     fn test_cleanup_1_active_temp_older_than_15_mins_preserved() {
-        let _lock = TEST_SERIAL_MUTEX.lock().unwrap();
+        let _lock = acquire_test_serial_lock();
         test_hooks::clear_all_hooks();
 
         let temp_root = std::env::temp_dir();
@@ -595,7 +608,7 @@ mod tests {
     /// liberado tras la finalización o caída del proceso) es eliminado de forma segura por el limpiador.
     #[test]
     fn test_cleanup_2_abandoned_temp_with_released_lock_deleted() {
-        let _lock = TEST_SERIAL_MUTEX.lock().unwrap();
+        let _lock = acquire_test_serial_lock();
         test_hooks::clear_all_hooks();
 
         let temp_root = std::env::temp_dir();
@@ -628,7 +641,7 @@ mod tests {
     /// el mismo temporal abandonado no producen eliminaciones concurrentes inseguras ni pánicos.
     #[test]
     fn test_cleanup_3_concurrent_cleanup_mutual_exclusion() {
-        let _lock = TEST_SERIAL_MUTEX.lock().unwrap();
+        let _lock = acquire_test_serial_lock();
         test_hooks::clear_all_hooks();
 
         let temp_root = std::env::temp_dir();
@@ -661,7 +674,7 @@ mod tests {
     /// de limpieza recupere y elimine el temporal abandonado.
     #[test]
     fn test_cleanup_4_unexpected_termination_recovery() {
-        let _lock = TEST_SERIAL_MUTEX.lock().unwrap();
+        let _lock = acquire_test_serial_lock();
         test_hooks::clear_all_hooks();
 
         let temp_root = std::env::temp_dir();
@@ -702,7 +715,7 @@ mod tests {
     /// o punto de reanálisis, la limpieza lo rechaza y NUNCA sigue el enlace ni elimina el contenido objetivo.
     #[test]
     fn test_cleanup_5_symlink_or_reparse_point_rejected() {
-        let _lock = TEST_SERIAL_MUTEX.lock().unwrap();
+        let _lock = acquire_test_serial_lock();
         test_hooks::clear_all_hooks();
 
         let temp_root = std::env::temp_dir();
@@ -745,7 +758,7 @@ mod tests {
     /// no cooperativo en Unix) producida durante la copia de bloques, abortando de forma segura con Conflict.
     #[test]
     fn test_locking_two_pass_detects_out_of_band_modification() {
-        let _lock = TEST_SERIAL_MUTEX.lock().unwrap();
+        let _lock = acquire_test_serial_lock();
         test_hooks::clear_all_hooks();
 
         let test_dir = std::env::temp_dir().join(format!("tempera_test_twopass_{}", Uuid::new_v4()));
@@ -797,7 +810,7 @@ mod tests {
     /// garantizando que la exclusión nunca se libera anticipadamente antes de la eliminación.
     #[test]
     fn test_lockfile_share_delete_semantics_no_premature_release() {
-        let _lock = TEST_SERIAL_MUTEX.lock().unwrap();
+        let _lock = acquire_test_serial_lock();
         test_hooks::clear_all_hooks();
 
         let temp_root = std::env::temp_dir();
@@ -836,7 +849,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn test_windows_memory_mapped_file_sharing_behavior() {
-        let _lock = TEST_SERIAL_MUTEX.lock().unwrap();
+        let _lock = acquire_test_serial_lock();
         test_hooks::clear_all_hooks();
 
         type HANDLE = *mut std::ffi::c_void;
@@ -1006,7 +1019,7 @@ mod tests {
             return; // Proceso hijo, evitar recursión
         }
 
-        let _lock = TEST_SERIAL_MUTEX.lock().unwrap();
+        let _lock = acquire_test_serial_lock();
         test_hooks::clear_all_hooks();
 
         use std::io::{BufRead, BufReader};

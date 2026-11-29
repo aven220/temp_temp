@@ -739,9 +739,10 @@ pub(crate) fn open_backup_source_file(backup_file_path: &Path) -> TemperaResult<
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
         const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_DELETE: u32 = 4;
 
         open_opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        open_opts.share_mode(FILE_SHARE_READ);
+        open_opts.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
     }
 
     let file = open_opts.open(backup_file_path).map_err(|e| {
