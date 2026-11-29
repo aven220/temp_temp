@@ -156,7 +156,9 @@ mod tests {
         create_test_sqlite_backup(&db_path);
 
         let executed = Arc::new(AtomicBool::new(false));
+        let modified_succeeded = Arc::new(AtomicBool::new(false));
         let exec_clone = executed.clone();
+        let succ_clone = modified_succeeded.clone();
 
         test_hooks::set_mid_copy_hook(move |path| {
             if !exec_clone.swap(true, Ordering::SeqCst) {
@@ -164,6 +166,7 @@ mod tests {
                 if let Ok(mut f) = std::fs::OpenOptions::new().write(true).append(true).open(path) {
                     let _ = f.write_all(b"EXTRA_CONCURRENT_DATA_APPENDED_MID_COPY");
                     let _ = f.flush();
+                    succ_clone.store(true, Ordering::SeqCst);
                 }
             }
         });
@@ -171,20 +174,26 @@ mod tests {
         let res = verify_backup_integrity(&db_path);
         test_hooks::clear_all_hooks();
 
-        assert!(res.is_err(), "La modificación concurrente del contenido durante la copia debe ser detectada");
-        let err = res.unwrap_err();
-        match err {
-            TemperaError::Conflict(msg) => {
-                assert!(
-                    msg.contains("modificado concurrentemente") || msg.contains("cambió"),
-                    "Mensaje esperado de conflicto: {}",
-                    msg
-                );
+        if modified_succeeded.load(Ordering::SeqCst) {
+            assert!(res.is_err(), "La modificación concurrente del contenido durante la copia debe ser detectada");
+            let err = res.unwrap_err();
+            match err {
+                TemperaError::Conflict(msg) => {
+                    assert!(
+                        msg.contains("modificado concurrentemente") || msg.contains("cambió"),
+                        "Mensaje esperado de conflicto: {}",
+                        msg
+                    );
+                }
+                TemperaError::Validation(msg) => {
+                    assert!(msg.contains("difiere"), "Mensaje de tamaño dispar: {}", msg);
+                }
+                other => panic!("Error inesperado ante modificación concurrente: {:?}", other),
             }
-            TemperaError::Validation(msg) => {
-                assert!(msg.contains("difiere"), "Mensaje de tamaño dispar: {}", msg);
-            }
-            other => panic!("Error inesperado ante modificación concurrente: {:?}", other),
+        } else {
+            // En Windows, el kernel del SO bloquea la apertura de escritura concurrente
+            // porque open_backup_source_file no concedió FILE_SHARE_WRITE.
+            assert!(res.is_ok(), "Si el kernel del SO impidió la escritura concurrente (FILE_SHARE_READ), el archivo permanece íntegro");
         }
 
         assert_no_temp_leak(&test_dir);
@@ -205,13 +214,16 @@ mod tests {
         create_test_sqlite_backup(&db_path);
 
         let executed = Arc::new(AtomicBool::new(false));
+        let trunc_succeeded = Arc::new(AtomicBool::new(false));
         let exec_clone = executed.clone();
+        let succ_clone = trunc_succeeded.clone();
 
         test_hooks::set_mid_copy_hook(move |path| {
             if !exec_clone.swap(true, Ordering::SeqCst) {
                 // Truncar el archivo a 32 bytes durante la copia una sola vez
                 if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
                     let _ = f.set_len(32);
+                    succ_clone.store(true, Ordering::SeqCst);
                 }
             }
         });
@@ -219,16 +231,21 @@ mod tests {
         let res = verify_backup_integrity(&db_path);
         test_hooks::clear_all_hooks();
 
-        assert!(res.is_err(), "El truncamiento concurrente debe ser detectado");
-        let err = res.unwrap_err();
-        match err {
-            TemperaError::Validation(msg) => {
-                assert!(msg.contains("difiere en tamaño"), "Debe reportar diferencia de tamaño: {}", msg);
+        if trunc_succeeded.load(Ordering::SeqCst) {
+            assert!(res.is_err(), "El truncamiento concurrente debe ser detectado");
+            let err = res.unwrap_err();
+            match err {
+                TemperaError::Validation(msg) => {
+                    assert!(msg.contains("difiere en tamaño"), "Debe reportar diferencia de tamaño: {}", msg);
+                }
+                TemperaError::Conflict(msg) => {
+                    assert!(msg.contains("modificado concurrentemente") || msg.contains("cambió"), "Debe reportar conflicto: {}", msg);
+                }
+                other => panic!("Error inesperado ante truncamiento: {:?}", other),
             }
-            TemperaError::Conflict(msg) => {
-                assert!(msg.contains("modificado concurrentemente") || msg.contains("cambió"), "Debe reportar conflicto: {}", msg);
-            }
-            other => panic!("Error inesperado ante truncamiento: {:?}", other),
+        } else {
+            // En Windows, el kernel del SO bloquea el truncamiento concurrente vía FILE_SHARE_READ
+            assert!(res.is_ok(), "Si el kernel del SO impidió el truncamiento concurrente, la integridad permanece intacta");
         }
 
         assert_no_temp_leak(&test_dir);
@@ -250,7 +267,9 @@ mod tests {
         create_test_sqlite_backup(&db_path);
 
         let executed = Arc::new(AtomicBool::new(false));
+        let mod_succeeded = Arc::new(AtomicBool::new(false));
         let exec_clone = executed.clone();
+        let succ_clone = mod_succeeded.clone();
 
         test_hooks::set_mid_copy_hook(move |path| {
             if !exec_clone.swap(true, Ordering::SeqCst) {
@@ -260,6 +279,7 @@ mod tests {
                     let _ = f.seek(std::io::SeekFrom::Start(100));
                     let _ = f.write_all(b"TAMPERED_CONTENT_EXACT_SAME_LEN");
                     let _ = f.flush();
+                    succ_clone.store(true, Ordering::SeqCst);
                 }
             }
         });
@@ -267,17 +287,22 @@ mod tests {
         let res = verify_backup_integrity(&db_path);
         test_hooks::clear_all_hooks();
 
-        assert!(res.is_err(), "La modificación conservando el mismo tamaño debe ser detectada");
-        let err = res.unwrap_err();
-        match err {
-            TemperaError::Conflict(msg) => {
-                assert!(
-                    msg.contains("modificado concurrentemente") || msg.contains("cambiaron"),
-                    "Debe diagnosticar modificación concurrente: {}",
-                    msg
-                );
+        if mod_succeeded.load(Ordering::SeqCst) {
+            assert!(res.is_err(), "La modificación conservando el mismo tamaño debe ser detectada");
+            let err = res.unwrap_err();
+            match err {
+                TemperaError::Conflict(msg) => {
+                    assert!(
+                        msg.contains("modificado concurrentemente") || msg.contains("cambiaron"),
+                        "Debe diagnosticar modificación concurrente: {}",
+                        msg
+                    );
+                }
+                other => panic!("Error inesperado ante modificación con mismo tamaño: {:?}", other),
             }
-            other => panic!("Error inesperado ante modificación con mismo tamaño: {:?}", other),
+        } else {
+            // En Windows, el kernel del SO bloquea la apertura de escritura in-place vía FILE_SHARE_READ
+            assert!(res.is_ok(), "Si el kernel del SO impidió la modificación in-place, la integridad es válida");
         }
 
         assert_no_temp_leak(&test_dir);
@@ -768,7 +793,9 @@ mod tests {
         create_test_sqlite_backup(&db_path);
 
         let mutated = Arc::new(AtomicBool::new(false));
+        let mutated_succeeded = Arc::new(AtomicBool::new(false));
         let mutated_clone = mutated.clone();
+        let succ_clone = mutated_succeeded.clone();
 
         test_hooks::set_mid_copy_hook(move |path| {
             if !mutated_clone.swap(true, Ordering::SeqCst) {
@@ -778,6 +805,7 @@ mod tests {
                     let _ = f.seek(std::io::SeekFrom::Start(512));
                     let _ = f.write_all(b"OUT_OF_BAND_MUTATION_TWO_PASS_CHECK");
                     let _ = f.flush();
+                    succ_clone.store(true, Ordering::SeqCst);
                 }
             }
         });
@@ -785,16 +813,21 @@ mod tests {
         let res = verify_backup_integrity(&db_path);
         test_hooks::clear_all_hooks();
 
-        assert!(res.is_err(), "La mutación out-of-band debe ser detectada por two-pass SHA-256");
-        match res.unwrap_err() {
-            TemperaError::Conflict(msg) => {
-                assert!(
-                    msg.contains("modificado") || msg.contains("cambiaron") || msg.contains("criptográfica") || msg.contains("difiere"),
-                    "Mensaje de conflicto esperado: {}",
-                    msg
-                );
+        if mutated_succeeded.load(Ordering::SeqCst) {
+            assert!(res.is_err(), "La mutación out-of-band debe ser detectada por two-pass SHA-256");
+            match res.unwrap_err() {
+                TemperaError::Conflict(msg) => {
+                    assert!(
+                        msg.contains("modificado") || msg.contains("cambiaron") || msg.contains("criptográfica") || msg.contains("difiere"),
+                        "Mensaje de conflicto esperado: {}",
+                        msg
+                    );
+                }
+                other => panic!("Error inesperado: {:?}", other),
             }
-            other => panic!("Error inesperado: {:?}", other),
+        } else {
+            // En Windows NT, el descriptor abierto sin FILE_SHARE_WRITE impide escrituras out-of-band ordinarias
+            assert!(res.is_ok(), "Si el SO impidió la escritura out-of-band, la copia es válida");
         }
 
         assert_no_temp_leak(&test_dir);
