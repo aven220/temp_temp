@@ -2006,4 +2006,126 @@ mod tests {
         );
         assert!(res_update.is_ok(), "Actualización de campos descriptivos no debe auto-colisionar");
     }
+
+    // -------------------------------------------------------------------------
+    // PRUEBA 29: Verificación de Apertura Segura de Respaldos (Copia Temporal Aislada, RAII y TOCTOU) (Prompt 03B.4D)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_29_secure_backup_verification_isolated_copy_raii_and_toctou() {
+        let temp_dir = std::env::temp_dir().join(format!("tempera_backup_test29_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let real_db = temp_dir.join("valid_backup.db");
+        {
+            let conn = rusqlite::Connection::open(&real_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE test_data (id INTEGER PRIMARY KEY, note TEXT);
+                 INSERT INTO test_data (id, note) VALUES (1, 'Integrity ok');"
+            ).unwrap();
+        }
+
+        // A. Demostrar que durante la verificación se procesa con éxito la base válida
+        let res_valid = crate::db::backup::verify_backup_integrity(&real_db);
+        assert!(res_valid.is_ok(), "El respaldo SQLite válido debe verificarse exitosamente");
+        assert_eq!(res_valid.unwrap(), true);
+
+        // B. Demostrar rechazo seguro de archivos corruptos con limpieza RAII
+        let corrupt_db = temp_dir.join("corrupt_backup.db");
+        std::fs::write(&corrupt_db, b"NOT_A_SQLITE_DATABASE_HEADER_CORRUPTED_BYTES").unwrap();
+        let res_corrupt = crate::db::backup::verify_backup_integrity(&corrupt_db);
+        assert!(res_corrupt.is_err(), "Un archivo no-SQLite o corrupto debe fallar la verificación");
+
+        // C. Demostrar rechazo de enlaces simbólicos sin abrir SQLite
+        #[cfg(unix)]
+        {
+            let symlink_db = temp_dir.join("symlink_attack.db");
+            std::os::unix::fs::symlink(&real_db, &symlink_db).unwrap();
+            let res_sym = crate::db::backup::verify_backup_integrity(&symlink_db);
+            assert!(res_sym.is_err(), "Symlink debe ser rechazado antes de cualquier copia");
+            assert!(res_sym.unwrap_err().to_string().contains("enlace simbólico"));
+        }
+
+        // D. Demostrar rechazo de directorios disfrazados de archivo .db
+        let fake_dir_db = temp_dir.join("directory_attack.db");
+        std::fs::create_dir_all(&fake_dir_db).unwrap();
+        let res_fake_dir = crate::db::backup::verify_backup_integrity(&fake_dir_db);
+        assert!(res_fake_dir.is_err(), "Directorio disfrazado de .db debe ser rechazado");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    // -------------------------------------------------------------------------
+    // PRUEBA 30: Consistencia Semántica de get_user_authorization y Matriz de Inspección (Prompt 03B.4D)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_30_semantic_consistency_get_user_authorization() {
+        let mut conn = create_test_rbac_db();
+
+        // Estructura: Sede Principal (FAC-01) y Sede Norte (FAC-02)
+        conn.execute("INSERT INTO facilities (id, code, name, is_active) VALUES ('FAC-01', 'F01', 'Sede Principal', 1)", []).unwrap();
+        conn.execute("INSERT INTO facilities (id, code, name, is_active) VALUES ('FAC-02', 'F02', 'Sede Norte', 1)", []).unwrap();
+        conn.execute("INSERT INTO areas (id, facility_id, code, name, is_active) VALUES ('AREA-01', 'FAC-01', 'A01', 'Farmacia Principal', 1)", []).unwrap();
+        conn.execute("INSERT INTO areas (id, facility_id, code, name, is_active) VALUES ('AREA-02', 'FAC-02', 'A02', 'Farmacia Norte', 1)", []).unwrap();
+
+        let valid_hash = hash_password("ClaveSegura123!").unwrap();
+
+        // 1. Usuarios:
+        // - usr-op-01: Operador con alcance en Sede Principal (sin permiso users:read)
+        // - usr-op-02: Operador con alcance en Sede Norte (sin permiso users:read)
+        // - usr-admin-fac1: Administrador con alcance en Sede Principal (con permiso users:read)
+        conn.execute(
+            "INSERT INTO users (id, username, full_name, email, password_hash, role, is_active) VALUES 
+             ('usr-op-02', 'operador2', 'Operador Norte', 'op2@tempera.local', ?1, 'OPERATOR_IN_CHARGE', 1),
+             ('usr-admin-fac1', 'admin_fac1', 'Admin Principal', 'admfac1@tempera.local', ?1, 'ADMINISTRATOR', 1)",
+            rusqlite::params![valid_hash],
+        ).unwrap();
+
+        // Asignar alcances
+        assign_scope(&mut conn, "usr-admin-001", "usr-op-01", ScopeType::Facility, Some("FAC-01"), None, None, None, "Op Sede Principal").unwrap();
+        assign_scope(&mut conn, "usr-admin-001", "usr-op-02", ScopeType::Facility, Some("FAC-02"), None, None, None, "Op Sede Norte").unwrap();
+        assign_scope(&mut conn, "usr-admin-001", "usr-admin-fac1", ScopeType::Facility, Some("FAC-01"), None, None, None, "Admin Sede Principal").unwrap();
+
+        // Iniciar sesiones para cada actor
+        let token_op1 = login_user(&mut conn, "usr-op-01", "operador1", "OPERATOR_IN_CHARGE");
+        let token_admin_fac1 = login_user(&mut conn, "usr-admin-fac1", "admin_fac1", "ADMINISTRATOR");
+
+        // A. Auto-inspección autenticada por usuario regular (usr-op-01):
+        // auth_ctx.user_id == user_id. NO requiere permiso users:read.
+        let auth_ctx_op1 = authenticate_session(&mut conn, &token_op1).unwrap();
+        assert_eq!(auth_ctx_op1.user_id, "usr-op-01");
+        // Comprobar que usr-op-01 NO posee el permiso users:read
+        let op1_has_users_read = authorize_action(&mut conn, &token_op1, "users:read", None);
+        assert!(op1_has_users_read.is_err(), "Operador regular no debe poseer el permiso users:read");
+        // La auto-inspección tiene éxito
+        assert!(validate_actor_can_inspect_user(&conn, &auth_ctx_op1.user_id, "usr-op-01").is_ok());
+        let self_summary = get_user_authorization(&conn, "usr-op-01").unwrap();
+        assert_eq!(self_summary.user_id, "usr-op-01");
+        assert_eq!(self_summary.role, Role::OperatorInCharge);
+
+        // B. Operador regular intentando consultar a un tercero (usr-op-02):
+        // auth_ctx.user_id != user_id. Exige users:read -> Denegado por falta de permiso.
+        let cross_auth = authorize_action(&mut conn, &token_op1, "users:read", None);
+        assert!(cross_auth.is_err(), "Operador sin users:read no puede consultar autorizaciones de terceros");
+        let err_str = cross_auth.unwrap_err().to_string();
+        assert!(err_str.contains("Missing required permission users:read") || err_str.contains("users:read"));
+
+        // C. Administrador jurisdiccional con users:read consultando a usuario dentro de su ámbito (usr-op-01 en FAC-01):
+        let auth_ctx_adm = authenticate_session(&mut conn, &token_admin_fac1).unwrap();
+        assert_eq!(auth_ctx_adm.user_id, "usr-admin-fac1");
+        // Tiene users:read
+        assert!(authorize_action(&mut conn, &token_admin_fac1, "users:read", None).is_ok());
+        // Está dentro de su jurisdicción (FAC-01)
+        assert!(validate_actor_can_inspect_user(&conn, &auth_ctx_adm.user_id, "usr-op-01").is_ok());
+        let op1_summary = get_user_authorization(&conn, "usr-op-01").unwrap();
+        assert_eq!(op1_summary.user_id, "usr-op-01");
+
+        // D. Administrador con users:read intentando consultar a usuario fuera de su alcance jurisdiccional (usr-op-02 en FAC-02):
+        // Tiene users:read...
+        assert!(authorize_action(&mut conn, &token_admin_fac1, "users:read", None).is_ok());
+        // ...pero validate_actor_can_inspect_user deniega por falta de jurisdicción territorial
+        let outside_res = validate_actor_can_inspect_user(&conn, &auth_ctx_adm.user_id, "usr-op-02");
+        assert!(outside_res.is_err(), "Administrador no puede inspeccionar usuarios fuera de su jurisdicción territorial");
+        let outside_err = outside_res.unwrap_err().to_string();
+        assert!(outside_err.contains("fuera de la jurisdicción") || outside_err.contains("alcance"));
+    }
 }

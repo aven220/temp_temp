@@ -2,9 +2,26 @@ use std::path::Path;
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use uuid::Uuid;
 use crate::error::{TemperaError, TemperaResult};
+
+/// Guard RAII para garantizar la limpieza atómica de archivos temporales de verificación
+struct TempVerificationGuard {
+    dir: std::path::PathBuf,
+    file: std::path::PathBuf,
+}
+
+impl Drop for TempVerificationGuard {
+    fn drop(&mut self) {
+        if self.file.exists() {
+            let _ = std::fs::remove_file(&self.file);
+        }
+        if self.dir.exists() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
 
 /// Realiza una copia de seguridad segura y atómica usando la API de Backup de SQLite
 pub fn create_sqlite_backup(
@@ -123,39 +140,111 @@ pub fn create_sqlite_backup(
     Ok(dest_path.to_string_lossy().to_string())
 }
 
-/// Verifica la integridad de un archivo de backup validando atributos de archivo y evitando symlinks
+/// Verifica la integridad de un archivo de backup mediante copia temporal privada y exclusiva,
+/// mitigando sustitución de ruta (TOCTOU), symlinks y modificaciones concurrentes.
 pub fn verify_backup_integrity(backup_file_path: &Path) -> TemperaResult<bool> {
-    // 1. Validar metadatos inmediatos antes de delegar en SQLite (rechazar symlinks y directorios)
-    let meta = std::fs::symlink_metadata(backup_file_path).map_err(|e| {
+    // 1. Validar metadatos inmediatos antes de procesar (rechazar symlinks y directorios)
+    let sym_meta = std::fs::symlink_metadata(backup_file_path).map_err(|e| {
         TemperaError::NotFound(format!("Archivo de backup no accesible: {:?} ({})", backup_file_path, e))
     })?;
 
-    if meta.file_type().is_symlink() {
+    if sym_meta.file_type().is_symlink() {
         return Err(TemperaError::Unauthorized(
             "Uso no autorizado de enlace simbólico como archivo de respaldo".into(),
         ));
     }
 
-    if !meta.is_file() {
+    if !sym_meta.is_file() {
         return Err(TemperaError::Validation(
             "El archivo de respaldo no es un archivo regular".into(),
         ));
     }
 
-    // 2. Abrir primero el archivo a nivel OS para asegurar que es legible y obtener descriptor
-    let file = File::open(backup_file_path)?;
-    let file_meta = file.metadata()?;
-    if !file_meta.is_file() {
+    // 2. Abrir primero el archivo a nivel OS para asegurar descriptor seguro
+    let mut src_file = File::open(backup_file_path).map_err(|e| {
+        TemperaError::NotFound(format!("No fue posible abrir el archivo de respaldo: {}", e))
+    })?;
+
+    let meta_before = src_file.metadata()?;
+    if !meta_before.is_file() {
         return Err(TemperaError::Validation(
             "El descriptor abierto no corresponde a un archivo regular".into(),
         ));
     }
+    let expected_len = meta_before.len();
+    let modified_before = meta_before.modified().ok();
 
-    // 3. Abrir como conexión SQLite de solo lectura y ejecutar PRAGMA integrity_check
+    // 3. Crear directorio temporal privado con permisos restrictivos (0o700)
+    let temp_dir = std::env::temp_dir().join(format!("tempera_backup_verify_{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&temp_dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    // 4. Crear archivo temporal privado y exclusivo (0o600)
+    let temp_file_path = temp_dir.join(format!("isolated_verify_{}.db", Uuid::new_v4()));
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+
+    let mut temp_file = open_opts.open(&temp_file_path).map_err(|e| {
+        TemperaError::Database(rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+    })?;
+
+    // Instanciar guard RAII para garantizar eliminación de archivos temporales ante cualquier retorno o pánico
+    let _guard = TempVerificationGuard {
+        dir: temp_dir,
+        file: temp_file_path.clone(),
+    };
+
+    // 5. Copiar datos desde el descriptor de origen hacia la copia temporal
+    let mut buffer = [0u8; 65536];
+    let mut copied_bytes: u64 = 0;
+    loop {
+        let n = src_file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        temp_file.write_all(&buffer[..n])?;
+        copied_bytes += n as u64;
+    }
+    temp_file.flush()?;
+    temp_file.sync_data()?;
+
+    // 6. Validar que la copia esté completa y que el origen no haya mutado concurrentemente
+    if copied_bytes != expected_len {
+        return Err(TemperaError::Validation(
+            "La copia temporal difiere en tamaño del archivo de respaldo origen".into(),
+        ));
+    }
+
+    let meta_after = src_file.metadata()?;
+    if meta_after.len() != expected_len || meta_after.modified().ok() != modified_before {
+        return Err(TemperaError::Conflict(
+            "El archivo fuente de respaldo fue modificado concurrentemente durante la verificación".into(),
+        ));
+    }
+
+    // Cerrar descriptores de escritura y origen antes de abrir SQLite
+    drop(temp_file);
+    drop(src_file);
+
+    // 7. Abrir SQLite EXCLUSIVAMENTE sobre la copia temporal privada
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI;
-    let conn = Connection::open_with_flags(backup_file_path, flags)?;
+    let conn = Connection::open_with_flags(&temp_file_path, flags)?;
 
     let integrity_result: String = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+
+    drop(conn);
+    // _guard se destruye aquí o en caso de error previo, eliminando archivo y directorio temporal
 
     Ok(integrity_result == "ok")
 }

@@ -102,8 +102,9 @@ pub fn run_migrations(conn: &mut Connection) -> TemperaResult<()> {
         .unwrap_or(false);
 
     if !v5_applied {
-        log::info!("Aplicando migración de integridad temporal 005_location_history_temporal_integrity...");
+        log::info!("Validando datos preexistentes y aplicando migración 005_location_history_temporal_integrity...");
         let tx = conn.transaction()?;
+        validate_preexisting_location_history(&tx)?;
         tx.execute_batch(MIGRATION_005_SQL)?;
         tx.execute(
             "INSERT INTO schema_migrations (version, name, checksum) VALUES (?1, ?2, ?3)",
@@ -111,6 +112,229 @@ pub fn run_migrations(conn: &mut Connection) -> TemperaResult<()> {
         )?;
         tx.commit()?;
         log::info!("Migración 005 aplicada y verificada con éxito.");
+    }
+
+    Ok(())
+}
+
+/// Valida la integridad estricta de todos los registros preexistentes en equipment_location_history
+/// antes de aplicar la migración 005. Si existe algún registro incompatible (fechas invertidas,
+/// fechas iguales, solapamientos, múltiples intervalos abiertos, valores nulos, formatos temporales
+/// inconsistentes o relaciones rotas), la validación aborta con diagnóstico detallado e identificable.
+pub fn validate_preexisting_location_history(tx: &rusqlite::Transaction) -> TemperaResult<()> {
+    if !table_exists_tx(tx, "equipment_location_history")? {
+        return Ok(());
+    }
+
+    // 1. Valores NULL o vacíos en campos obligatorios
+    let null_counts: i64 = tx.query_row(
+        "SELECT COUNT(1) FROM equipment_location_history 
+         WHERE id IS NULL OR id = '' 
+            OR equipment_id IS NULL OR equipment_id = '' 
+            OR area_id IS NULL OR area_id = '' 
+            OR assigned_from_utc IS NULL OR assigned_from_utc = ''",
+        [],
+        |r| r.get(0),
+    )?;
+    if null_counts > 0 {
+        return Err(TemperaError::Validation(format!(
+            "ERR_MIGRATION_005_PRECHECK: Se detectaron {} registros con valores NULL o vacíos en campos obligatorios",
+            null_counts
+        )));
+    }
+
+    // 2. Relaciones con equipos o áreas inexistentes
+    let orphan_eq: i64 = tx.query_row(
+        "SELECT COUNT(1) FROM equipment_location_history loc 
+         LEFT JOIN equipment e ON loc.equipment_id = e.id 
+         WHERE e.id IS NULL",
+        [],
+        |r| r.get(0),
+    )?;
+    if orphan_eq > 0 {
+        return Err(TemperaError::Validation(format!(
+            "ERR_MIGRATION_005_PRECHECK: Se detectaron {} registros con equipment_id inexistente en tabla equipment",
+            orphan_eq
+        )));
+    }
+
+    let orphan_area: i64 = tx.query_row(
+        "SELECT COUNT(1) FROM equipment_location_history loc 
+         LEFT JOIN areas a ON loc.area_id = a.id 
+         WHERE a.id IS NULL",
+        [],
+        |r| r.get(0),
+    )?;
+    if orphan_area > 0 {
+        return Err(TemperaError::Validation(format!(
+            "ERR_MIGRATION_005_PRECHECK: Se detectaron {} registros con area_id inexistente en tabla areas",
+            orphan_area
+        )));
+    }
+
+    // 3. Fechas invertidas o iguales en SQL
+    let inverted_count: i64 = tx.query_row(
+        "SELECT COUNT(1) FROM equipment_location_history 
+         WHERE assigned_to_utc IS NOT NULL AND assigned_to_utc <= assigned_from_utc",
+        [],
+        |r| r.get(0),
+    )?;
+    if inverted_count > 0 {
+        return Err(TemperaError::Validation(format!(
+            "ERR_MIGRATION_005_PRECHECK: Se detectaron {} registros con fechas invertidas o iguales (assigned_to_utc <= assigned_from_utc)",
+            inverted_count
+        )));
+    }
+
+    // 4. Múltiples intervalos abiertos simultáneos para un mismo equipo
+    let multi_open: i64 = tx.query_row(
+        "SELECT COUNT(1) FROM (
+             SELECT equipment_id FROM equipment_location_history 
+             WHERE assigned_to_utc IS NULL 
+             GROUP BY equipment_id 
+             HAVING COUNT(1) > 1
+         )",
+        [],
+        |r| r.get(0),
+    )?;
+    if multi_open > 0 {
+        return Err(TemperaError::Validation(format!(
+            "ERR_MIGRATION_005_PRECHECK: Se detectaron {} equipos con múltiples intervalos abiertos simultáneos (assigned_to_utc IS NULL)",
+            multi_open
+        )));
+    }
+
+    // 5. Intervalos superpuestos para un mismo equipo en SQL
+    let overlap_count: i64 = tx.query_row(
+        "SELECT COUNT(1) FROM equipment_location_history a
+         JOIN equipment_location_history b ON a.equipment_id = b.equipment_id AND a.id != b.id
+         WHERE a.assigned_from_utc < COALESCE(b.assigned_to_utc, '9999-12-31T23:59:59Z')
+           AND COALESCE(a.assigned_to_utc, '9999-12-31T23:59:59Z') > b.assigned_from_utc",
+        [],
+        |r| r.get(0),
+    )?;
+    if overlap_count > 0 {
+        return Err(TemperaError::Validation(format!(
+            "ERR_MIGRATION_005_PRECHECK: Se detectaron intervalos temporales superpuestos para un mismo equipo ({} colisiones)",
+            overlap_count
+        )));
+    }
+
+    // 6. Validación exhaustiva de formatos temporales y normalización UTC en Rust
+    let mut stmt = tx.prepare(
+        "SELECT id, equipment_id, assigned_from_utc, assigned_to_utc 
+         FROM equipment_location_history 
+         ORDER BY equipment_id, assigned_from_utc"
+    )?;
+
+    #[allow(dead_code)]
+    struct RawInterval {
+        id: String,
+        equipment_id: String,
+        from_str: String,
+        to_str: Option<String>,
+        from_dt: chrono::DateTime<chrono::Utc>,
+        to_dt: Option<chrono::DateTime<chrono::Utc>>,
+    }
+
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(3)?,
+        ))
+    })?;
+
+    let mut intervals = Vec::new();
+    for row_res in rows {
+        let (id, eq_id, from_s, to_s) = row_res?;
+
+        // Validar que assigned_from_utc cumpla formato canónico UTC terminado en 'Z'
+        if !from_s.ends_with('Z') {
+            return Err(TemperaError::Validation(format!(
+                "ERR_MIGRATION_005_PRECHECK: assigned_from_utc en registro {} no cumple formato UTC canónico terminado en 'Z': '{}'",
+                id, from_s
+            )));
+        }
+
+        let from_dt = chrono::DateTime::parse_from_rfc3339(&from_s)
+            .map_err(|e| TemperaError::Validation(format!(
+                "ERR_MIGRATION_005_PRECHECK: Formato temporal inválido en assigned_from_utc del registro {}: {} ({})",
+                id, from_s, e
+            )))?
+            .to_utc();
+
+        let to_dt = if let Some(ref to_s_val) = to_s {
+            if !to_s_val.ends_with('Z') {
+                return Err(TemperaError::Validation(format!(
+                    "ERR_MIGRATION_005_PRECHECK: assigned_to_utc en registro {} no cumple formato UTC canónico terminado en 'Z': '{}'",
+                    id, to_s_val
+                )));
+            }
+            let parsed = chrono::DateTime::parse_from_rfc3339(to_s_val)
+                .map_err(|e| TemperaError::Validation(format!(
+                    "ERR_MIGRATION_005_PRECHECK: Formato temporal inválido en assigned_to_utc del registro {}: {} ({})",
+                    id, to_s_val, e
+                )))?
+                .to_utc();
+
+            if parsed <= from_dt {
+                return Err(TemperaError::Validation(format!(
+                    "ERR_MIGRATION_005_PRECHECK: Intervalo temporal invertido o nulo en registro {}: {} <= {}",
+                    id, to_s_val, from_s
+                )));
+            }
+            Some(parsed)
+        } else {
+            None
+        };
+
+        intervals.push(RawInterval {
+            id,
+            equipment_id: eq_id,
+            from_str: from_s,
+            to_str: to_s,
+            from_dt,
+            to_dt,
+        });
+    }
+
+    // 7. Agrupar por equipo y verificar ausencia de solapamientos a nivel de DateTime
+    // Comprobando que los intervalos adyacentes válidos (prev.to_dt == curr.from_dt) sean respetados
+    use std::collections::HashMap;
+    let mut by_equipment: HashMap<String, Vec<&RawInterval>> = HashMap::new();
+    for it in &intervals {
+        by_equipment.entry(it.equipment_id.clone()).or_default().push(it);
+    }
+
+    for (eq, mut list) in by_equipment {
+        list.sort_by_key(|a| a.from_dt);
+        let mut open_seen = false;
+        for i in 0..list.len() {
+            let curr = list[i];
+            if open_seen {
+                return Err(TemperaError::Validation(format!(
+                    "ERR_MIGRATION_005_PRECHECK: El equipo {} posee un intervalo posterior a un intervalo abierto no cerrado",
+                    eq
+                )));
+            }
+            if curr.to_dt.is_none() {
+                open_seen = true;
+            }
+            if i + 1 < list.len() {
+                let next = list[i + 1];
+                if let Some(curr_to) = curr.to_dt {
+                    if next.from_dt < curr_to {
+                        return Err(TemperaError::Validation(format!(
+                            "ERR_MIGRATION_005_PRECHECK: Solapamiento temporal detectado para equipo {}: [{:?}, {:?}) se solapa con [{:?}, {:?})",
+                            eq, curr.from_str, curr.to_str, next.from_str, next.to_str
+                        )));
+                    }
+                    // Si next.from_dt == curr_to, es un intervalo adyacente válido: permitido.
+                }
+            }
+        }
     }
 
     Ok(())
@@ -229,7 +453,7 @@ pub fn apply_migration_002(conn: &mut Connection) -> TemperaResult<()> {
             'loc-' || id,
             id,
             area_id,
-            COALESCE(created_at, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+            strftime('%Y-%m-%dT%H:%M:%SZ', COALESCE(created_at, 'now')),
             NULL,
             'Ubicación inicial importada de migración 001',
             'usr-admin-001'
