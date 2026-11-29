@@ -3755,6 +3755,7 @@ dependencies = [
  "argon2",
  "base64 0.21.7",
  "chrono",
+ "libc",
  "log",
  "rand_core",
  "rusqlite",

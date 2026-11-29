@@ -1,26 +1,266 @@
+use std::fs::File;
+use std::io::{Read, Seek, Write};
 use std::path::Path;
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
-use std::fs::File;
-use std::io::{Read, Write};
 use uuid::Uuid;
 use crate::error::{TemperaError, TemperaResult};
 
+#[cfg(windows)]
+mod windows_security {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    type BOOL = i32;
+    type DWORD = u32;
+    type LPVOID = *mut std::ffi::c_void;
+    type LPCWSTR = *const u16;
+    type PSECURITY_DESCRIPTOR = *mut std::ffi::c_void;
+    type PACL = *mut std::ffi::c_void;
+
+    const SDDL_REVISION_1: DWORD = 1;
+    const SE_FILE_OBJECT: DWORD = 1;
+    const DACL_SECURITY_INFORMATION: DWORD = 0x00000004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: DWORD = 0x80000000;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            StringSecurityDescriptor: LPCWSTR,
+            StringSDRevision: DWORD,
+            SecurityDescriptor: *mut PSECURITY_DESCRIPTOR,
+            SecurityDescriptorSize: *mut DWORD,
+        ) -> BOOL;
+
+        fn SetNamedSecurityInfoW(
+            pObjectName: LPCWSTR,
+            ObjectType: DWORD,
+            SecurityInfo: DWORD,
+            psidOwner: LPVOID,
+            psidGroup: LPVOID,
+            pDacl: PACL,
+            pSacl: PACL,
+        ) -> DWORD;
+
+        fn GetSecurityDescriptorDacl(
+            pSecurityDescriptor: PSECURITY_DESCRIPTOR,
+            lpbDaclPresent: *mut BOOL,
+            pDacl: *mut PACL,
+            lpbDaclDefaulted: *mut BOOL,
+        ) -> BOOL;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(hMem: LPVOID) -> LPVOID;
+    }
+
+    pub fn set_restrictive_acl_windows(path: &Path) -> Result<(), String> {
+        let path_w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SDDL: DACL protegida (D:P) sin herencia de %TEMP%, con Full Access (FA),
+        // Object Inherit (OI) y Container Inherit (CI) exclusivamente para:
+        // - Propietario / Usuario actual (OW)
+        // - SYSTEM local (SY)
+        // - Administradores integrados (BA)
+        let sddl: Vec<u16> = "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0".encode_utf16().collect();
+
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err("Falló ConvertStringSecurityDescriptorToSecurityDescriptorW al parsear SDDL".to_string());
+        }
+
+        let mut dacl_present: BOOL = 0;
+        let mut dacl: PACL = std::ptr::null_mut();
+        let mut dacl_defaulted: BOOL = 0;
+        let dacl_ok = unsafe {
+            GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+        };
+
+        let result = if dacl_ok != 0 && dacl_present != 0 {
+            let res = unsafe {
+                SetNamedSecurityInfoW(
+                    path_w.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    dacl,
+                    std::ptr::null_mut(),
+                )
+            };
+            if res == 0 {
+                Ok(())
+            } else {
+                Err(format!("SetNamedSecurityInfoW falló con código {}", res))
+            }
+        } else {
+            Err("GetSecurityDescriptorDacl no obtuvo un DACL válido".to_string())
+        };
+
+        unsafe {
+            LocalFree(sd as LPVOID);
+        }
+
+        result
+    }
+}
+
+/// Hooks de prueba deterministas aislados (activos EXCLUSIVAMENTE en #[cfg(test)])
+#[cfg(test)]
+pub mod test_hooks {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    pub type HookFn = Arc<dyn Fn(&std::path::Path) + Send + Sync>;
+
+    static PRE_OPEN_HOOK: std::sync::RwLock<Option<HookFn>> = std::sync::RwLock::new(None);
+    static POST_OPEN_HOOK: std::sync::RwLock<Option<HookFn>> = std::sync::RwLock::new(None);
+    static MID_COPY_HOOK: std::sync::RwLock<Option<HookFn>> = std::sync::RwLock::new(None);
+    static SIMULATE_COPY_IO_ERROR: AtomicBool = AtomicBool::new(false);
+
+    pub fn set_pre_open_hook<F>(f: F)
+    where
+        F: Fn(&std::path::Path) + Send + Sync + 'static,
+    {
+        *PRE_OPEN_HOOK.write().unwrap() = Some(Arc::new(f));
+    }
+
+    pub fn set_post_open_hook<F>(f: F)
+    where
+        F: Fn(&std::path::Path) + Send + Sync + 'static,
+    {
+        *POST_OPEN_HOOK.write().unwrap() = Some(Arc::new(f));
+    }
+
+    pub fn set_mid_copy_hook<F>(f: F)
+    where
+        F: Fn(&std::path::Path) + Send + Sync + 'static,
+    {
+        *MID_COPY_HOOK.write().unwrap() = Some(Arc::new(f));
+    }
+
+    pub fn set_simulate_copy_io_error(val: bool) {
+        SIMULATE_COPY_IO_ERROR.store(val, Ordering::SeqCst);
+    }
+
+    pub fn clear_all_hooks() {
+        *PRE_OPEN_HOOK.write().unwrap() = None;
+        *POST_OPEN_HOOK.write().unwrap() = None;
+        *MID_COPY_HOOK.write().unwrap() = None;
+        SIMULATE_COPY_IO_ERROR.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) fn trigger_pre_open(path: &std::path::Path) {
+        if let Some(ref hook) = *PRE_OPEN_HOOK.read().unwrap() {
+            hook(path);
+        }
+    }
+
+    pub(crate) fn trigger_post_open(path: &std::path::Path) {
+        if let Some(ref hook) = *POST_OPEN_HOOK.read().unwrap() {
+            hook(path);
+        }
+    }
+
+    pub(crate) fn trigger_mid_copy(path: &std::path::Path) {
+        if let Some(ref hook) = *MID_COPY_HOOK.read().unwrap() {
+            hook(path);
+        }
+    }
+
+    pub(crate) fn should_simulate_copy_io_error() -> bool {
+        SIMULATE_COPY_IO_ERROR.load(Ordering::SeqCst)
+    }
+}
+
 /// Guard RAII para garantizar la limpieza atómica de archivos temporales de verificación
-struct TempVerificationGuard {
+pub struct TempVerificationGuard {
     dir: std::path::PathBuf,
     file: std::path::PathBuf,
+    file_handle: Option<File>,
+}
+
+impl TempVerificationGuard {
+    pub fn new(dir: std::path::PathBuf, file: std::path::PathBuf, file_handle: File) -> Self {
+        Self {
+            dir,
+            file,
+            file_handle: Some(file_handle),
+        }
+    }
+
+    /// Cierra explícitamente el descriptor del archivo temporal antes de que SQLite intente abrirlo.
+    /// Esto es crítico en Windows para evitar violaciones de compartición (sharing violations).
+    pub fn close_file_handle(&mut self) {
+        self.file_handle.take();
+    }
+
+    pub fn dir_path(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn file_path(&self) -> &Path {
+        &self.file
+    }
 }
 
 impl Drop for TempVerificationGuard {
     fn drop(&mut self) {
+        // 1. Asegurar que el descriptor de archivo temporal esté 100% cerrado antes de eliminarlo
+        self.file_handle.take();
+
+        // 2. Eliminar archivo temporal
         if self.file.exists() {
             let _ = std::fs::remove_file(&self.file);
         }
+
+        // 3. Eliminar directorio temporal privado
         if self.dir.exists() {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
+}
+
+/// Limpia directorios temporales de verificación residuales o huérfanos dejados por caídas
+/// abruptas previas del proceso (ej. SIGKILL, corte de energía, terminación forzada).
+/// Solo elimina directorios creados hace más de 15 minutos para garantizar que no interfiera
+/// con verificaciones activas en curso.
+pub fn cleanup_stale_verification_temps() -> TemperaResult<usize> {
+    let temp_root = std::env::temp_dir();
+    let mut cleaned = 0;
+    let now = std::time::SystemTime::now();
+    let stale_threshold = std::time::Duration::from_secs(900); // 15 minutos
+
+    if let Ok(entries) = std::fs::read_dir(&temp_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if name.starts_with("tempera_backup_verify_") {
+                        if let Ok(meta) = entry.metadata() {
+                            if let Ok(modified) = meta.modified() {
+                                if let Ok(age) = now.duration_since(modified) {
+                                    if age > stale_threshold {
+                                        let _ = std::fs::remove_dir_all(&path);
+                                        cleaned += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(cleaned)
 }
 
 /// Realiza una copia de seguridad segura y atómica usando la API de Backup de SQLite
@@ -140,9 +380,55 @@ pub fn create_sqlite_backup(
     Ok(dest_path.to_string_lossy().to_string())
 }
 
+/// Abre el archivo fuente de respaldo con flags nativas por plataforma que impiden
+/// seguir enlaces simbólicos o puntos de reanálisis durante la apertura misma.
+fn open_backup_source_file(backup_file_path: &Path) -> TemperaResult<File> {
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.read(true);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NOFOLLOW);
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
+        const FILE_SHARE_READ: u32 = 1;
+
+        open_opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        open_opts.share_mode(FILE_SHARE_READ);
+    }
+
+    let file = open_opts.open(backup_file_path).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return TemperaError::Unauthorized(
+                "Uso no autorizado de enlace simbólico como archivo de respaldo".into()
+            );
+        }
+        if e.kind() == std::io::ErrorKind::NotFound {
+            TemperaError::NotFound(format!("Archivo de backup no accesible: {:?} ({})", backup_file_path, e))
+        } else if e.kind() == std::io::ErrorKind::PermissionDenied {
+            TemperaError::Unauthorized(format!("Acceso denegado al abrir archivo de respaldo: {}", e))
+        } else {
+            TemperaError::NotFound(format!("No fue posible abrir el archivo de respaldo: {}", e))
+        }
+    })?;
+
+    Ok(file)
+}
+
 /// Verifica la integridad de un archivo de backup mediante copia temporal privada y exclusiva,
-/// mitigando sustitución de ruta (TOCTOU), symlinks y modificaciones concurrentes.
+/// con apertura segura inmune a sustitución de symlinks (O_NOFOLLOW / FILE_FLAG_OPEN_REPARSE_POINT),
+/// detección de sustitución de inodo/file_index, verificación de inmutabilidad de doble pasada (two-pass),
+/// DACL/permisos restrictivos por plataforma (0o700/0o600 / SDDL protegida) y limpieza RAII garantizada.
 pub fn verify_backup_integrity(backup_file_path: &Path) -> TemperaResult<bool> {
+    // 0. Limpieza pasiva de directorios temporales huérfanos dejados por cierres abruptos
+    let _ = cleanup_stale_verification_temps();
+
     // 1. Validar metadatos inmediatos antes de procesar (rechazar symlinks y directorios)
     let sym_meta = std::fs::symlink_metadata(backup_file_path).map_err(|e| {
         TemperaError::NotFound(format!("Archivo de backup no accesible: {:?} ({})", backup_file_path, e))
@@ -160,21 +446,57 @@ pub fn verify_backup_integrity(backup_file_path: &Path) -> TemperaResult<bool> {
         ));
     }
 
-    // 2. Abrir primero el archivo a nivel OS para asegurar descriptor seguro
-    let mut src_file = File::open(backup_file_path).map_err(|e| {
-        TemperaError::NotFound(format!("No fue posible abrir el archivo de respaldo: {}", e))
-    })?;
+    // Hook de prueba: inmediatamente antes de abrir el descriptor de origen
+    #[cfg(test)]
+    test_hooks::trigger_pre_open(backup_file_path);
 
+    // 2. Abrir archivo fuente con flags anti-symlink y bloqueo de compartición a nivel de kernel
+    let mut src_file = open_backup_source_file(backup_file_path)?;
+
+    // 3. Inspeccionar metadatos directamente sobre el descriptor abierto (fstat / GetFileInformationByHandle)
     let meta_before = src_file.metadata()?;
-    if !meta_before.is_file() {
+    if !meta_before.file_type().is_file() {
         return Err(TemperaError::Validation(
             "El descriptor abierto no corresponde a un archivo regular".into(),
         ));
     }
+
+    #[cfg(windows)]
+    if meta_before.file_type().is_symlink() {
+        return Err(TemperaError::Unauthorized(
+            "Uso no autorizado de punto de reanálisis o enlace simbólico como archivo de respaldo".into(),
+        ));
+    }
+
     let expected_len = meta_before.len();
     let modified_before = meta_before.modified().ok();
 
-    // 3. Crear directorio temporal privado con permisos restrictivos (0o700)
+    #[cfg(unix)]
+    let initial_path_ident = {
+        use std::os::unix::fs::MetadataExt;
+        (meta_before.dev(), meta_before.ino())
+    };
+
+    #[cfg(windows)]
+    let initial_path_ident = {
+        use std::os::windows::fs::MetadataExt;
+        (meta_before.volume_serial_number(), meta_before.file_index())
+    };
+
+    // En Unix, aplicar bloqueo consultivo compartido (LOCK_SH) frente a escritores cooperativos
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            let _ = libc::flock(src_file.as_raw_fd(), libc::LOCK_SH);
+        }
+    }
+
+    // Hook de prueba: inmediatamente después de abrir el descriptor
+    #[cfg(test)]
+    test_hooks::trigger_post_open(backup_file_path);
+
+    // 4. Crear directorio temporal privado con permisos restrictivos (0o700 en Unix, DACL protegida en Windows)
     let temp_dir = std::env::temp_dir().join(format!("tempera_backup_verify_{}", Uuid::new_v4()));
     std::fs::create_dir_all(&temp_dir)?;
 
@@ -184,7 +506,12 @@ pub fn verify_backup_integrity(backup_file_path: &Path) -> TemperaResult<bool> {
         let _ = std::fs::set_permissions(&temp_dir, std::fs::Permissions::from_mode(0o700));
     }
 
-    // 4. Crear archivo temporal privado y exclusivo (0o600)
+    #[cfg(windows)]
+    {
+        let _ = windows_security::set_restrictive_acl_windows(&temp_dir);
+    }
+
+    // 5. Crear archivo temporal privado y exclusivo
     let temp_file_path = temp_dir.join(format!("isolated_verify_{}.db", Uuid::new_v4()));
     let mut open_opts = std::fs::OpenOptions::new();
     open_opts.write(true).create_new(true);
@@ -195,37 +522,90 @@ pub fn verify_backup_integrity(backup_file_path: &Path) -> TemperaResult<bool> {
         open_opts.mode(0o600);
     }
 
-    let mut temp_file = open_opts.open(&temp_file_path).map_err(|e| {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_DELETE: u32 = 4;
+        open_opts.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+    }
+
+    let temp_file = open_opts.open(&temp_file_path).map_err(|e| {
         TemperaError::Database(rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
     })?;
 
-    // Instanciar guard RAII para garantizar eliminación de archivos temporales ante cualquier retorno o pánico
-    let _guard = TempVerificationGuard {
-        dir: temp_dir,
-        file: temp_file_path.clone(),
-    };
+    // Instanciar guardián RAII que toma posesión del handle temporal y garantiza limpieza atómica
+    let mut guard = TempVerificationGuard::new(temp_dir, temp_file_path.clone(), temp_file);
 
-    // 5. Copiar datos desde el descriptor de origen hacia la copia temporal
+    // 6. Pasada 1: Copiar bloques y calcular hash SHA-256 en vuelo
     let mut buffer = [0u8; 65536];
     let mut copied_bytes: u64 = 0;
+    let mut hasher_pass1 = Sha256::new();
+
     loop {
         let n = src_file.read(&mut buffer)?;
         if n == 0 {
             break;
         }
-        temp_file.write_all(&buffer[..n])?;
+
+        #[cfg(test)]
+        test_hooks::trigger_mid_copy(backup_file_path);
+
+        #[cfg(test)]
+        if test_hooks::should_simulate_copy_io_error() {
+            return Err(TemperaError::Database(rusqlite::Error::ToSqlConversionFailure(
+                Box::new(std::io::Error::new(std::io::ErrorKind::Other, "Simulated I/O error during backup verification copy"))
+            )));
+        }
+
+        if let Some(ref mut handle) = guard.file_handle {
+            handle.write_all(&buffer[..n])?;
+        }
+        hasher_pass1.update(&buffer[..n]);
         copied_bytes += n as u64;
     }
-    temp_file.flush()?;
-    temp_file.sync_data()?;
 
-    // 6. Validar que la copia esté completa y que el origen no haya mutado concurrentemente
+    if let Some(ref mut handle) = guard.file_handle {
+        handle.flush()?;
+        handle.sync_data()?;
+    }
+
     if copied_bytes != expected_len {
         return Err(TemperaError::Validation(
             "La copia temporal difiere en tamaño del archivo de respaldo origen".into(),
         ));
     }
 
+    let hash_pass1 = hasher_pass1.finalize();
+
+    // 7. Pasada 2: Rebobinar descriptor de origen y verificar inmutabilidad criptográfica
+    src_file.seek(std::io::SeekFrom::Start(0))?;
+
+    let mut hasher_pass2 = Sha256::new();
+    let mut pass2_bytes: u64 = 0;
+    loop {
+        let n = src_file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hasher_pass2.update(&buffer[..n]);
+        pass2_bytes += n as u64;
+    }
+
+    if pass2_bytes != expected_len {
+        return Err(TemperaError::Conflict(
+            "El tamaño del archivo fuente cambió durante la verificación".into(),
+        ));
+    }
+
+    let hash_pass2 = hasher_pass2.finalize();
+    if hash_pass1 != hash_pass2 {
+        return Err(TemperaError::Conflict(
+            "El contenido del archivo fuente fue modificado concurrentemente durante la copia".into(),
+        ));
+    }
+
+    // 8. Re-validación de metadatos en descriptor de origen
     let meta_after = src_file.metadata()?;
     if meta_after.len() != expected_len || meta_after.modified().ok() != modified_before {
         return Err(TemperaError::Conflict(
@@ -233,18 +613,45 @@ pub fn verify_backup_integrity(backup_file_path: &Path) -> TemperaResult<bool> {
         ));
     }
 
-    // Cerrar descriptores de escritura y origen antes de abrir SQLite
-    drop(temp_file);
+    // 9. Re-validación de identidad del archivo en la ruta de disco (detección de sustitución de inodo/file_index)
+    let current_path_meta = std::fs::symlink_metadata(backup_file_path).map_err(|e| {
+        TemperaError::Conflict(format!("El archivo fuente en disco fue eliminado o sustituido: {}", e))
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let current_path_ident = (current_path_meta.dev(), current_path_meta.ino());
+        if current_path_ident != initial_path_ident {
+            return Err(TemperaError::Conflict(
+                "El archivo en la ruta original fue sustituido en disco durante la verificación".into(),
+            ));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let current_path_ident = (current_path_meta.volume_serial_number(), current_path_meta.file_index());
+        if current_path_ident != initial_path_ident {
+            return Err(TemperaError::Conflict(
+                "El archivo en la ruta original fue sustituido en disco durante la verificación".into(),
+            ));
+        }
+    }
+
+    // 10. Cerrar descriptores de escritura y origen antes de abrir SQLite
+    guard.close_file_handle();
     drop(src_file);
 
-    // 7. Abrir SQLite EXCLUSIVAMENTE sobre la copia temporal privada
+    // 11. Abrir SQLite EXCLUSIVAMENTE sobre la copia temporal privada aislada
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI;
     let conn = Connection::open_with_flags(&temp_file_path, flags)?;
 
     let integrity_result: String = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
 
     drop(conn);
-    // _guard se destruye aquí o en caso de error previo, eliminando archivo y directorio temporal
+    // guard se destruye aquí o en caso de error previo, eliminando archivo y directorio temporal
 
     Ok(integrity_result == "ok")
 }

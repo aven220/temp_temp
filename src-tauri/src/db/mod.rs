@@ -6,6 +6,8 @@ mod migration_002_tests;
 mod migration_003_tests;
 #[cfg(test)]
 mod migration_005_tests;
+#[cfg(test)]
+mod backup_concurrency_tests;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
