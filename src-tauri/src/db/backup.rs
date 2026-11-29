@@ -238,7 +238,10 @@ pub mod test_hooks {
 
 /// Adquiere un bloqueo exclusivo por ejecución sobre el archivo `verify.lock` dentro del directorio temporal.
 /// En Unix: Aplica `flock(LOCK_EX | LOCK_NB)` consultivo no bloqueante.
-/// En Windows: Abre el descriptor con `share_mode = 0` (exclusivo total, sin compartir lectura, escritura ni eliminación).
+/// En Windows: Abre el descriptor con `share_mode = FILE_SHARE_DELETE` (4).
+///   - Deniega `FILE_SHARE_READ` (1) y `FILE_SHARE_WRITE` (2): ningún otro proceso puede abrir para lectura o escritura.
+///   - Concede `FILE_SHARE_DELETE` (4): permite que el proceso que retiene el handle marque y elimine el archivo
+///     sin tener que liberar anticipadamente la exclusión del descriptor.
 pub(crate) fn acquire_verification_lock(lock_path: &Path) -> TemperaResult<File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true).write(true).create_new(true);
@@ -252,7 +255,8 @@ pub(crate) fn acquire_verification_lock(lock_path: &Path) -> TemperaResult<File>
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        opts.share_mode(0); // Exclusividad estricta en Windows (rechaza share read, write y delete)
+        const FILE_SHARE_DELETE: u32 = 4;
+        opts.share_mode(FILE_SHARE_DELETE);
     }
 
     let file = opts.open(lock_path).map_err(|e| {
@@ -284,9 +288,11 @@ pub(crate) fn try_acquire_cleanup_lock(lock_path: &Path) -> Option<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        // En Windows, share_mode = 0 exige exclusividad total.
-        // Si otro proceso tiene el lockfile abierto, CreateFileW falla con ERROR_SHARING_VIOLATION.
-        opts.share_mode(0);
+        const FILE_SHARE_DELETE: u32 = 4;
+        // Solicita lectura/escritura concediendo solo FILE_SHARE_DELETE.
+        // Si una verificación activa tiene abierto verify.lock (sin conceder share read/write),
+        // CreateFileW falla con ERROR_SHARING_VIOLATION (código 32).
+        opts.share_mode(FILE_SHARE_DELETE);
     }
 
     let file = opts.open(lock_path).ok()?;
@@ -364,14 +370,16 @@ impl Drop for TempVerificationGuard {
             let _ = std::fs::remove_file(&self.file);
         }
 
-        // 2. Cerrar y liberar el bloqueo exclusivo sobre el directorio
-        self.lock_file.take();
-
+        // 2. Eliminar el lockfile mientras el descriptor lock_file sigue abierto
+        // (En Windows, FILE_SHARE_DELETE permite eliminarlo sin liberar la exclusión previamente)
         if self.lock_path.exists() {
             let _ = std::fs::remove_file(&self.lock_path);
         }
 
-        // 3. Eliminar directorio temporal privado
+        // 3. Cerrar y liberar el descriptor de bloqueo exclusivo
+        self.lock_file.take();
+
+        // 4. Eliminar directorio temporal privado
         if self.dir.exists() {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
@@ -449,20 +457,19 @@ pub fn cleanup_stale_verification_temps() -> TemperaResult<usize> {
         };
 
         let lock_path = path.join("verify.lock");
-        let should_delete = if lock_path.exists() {
+        let (should_delete, cleanup_lock_handle) = if lock_path.exists() {
             // Caso con archivo de bloqueo: Intentar adquirir el lock exclusivo sin bloquear
             if let Some(lock_handle) = try_acquire_cleanup_lock(&lock_path) {
-                // Lock adquirido con éxito: El proceso original terminó/cayó y liberó el lock
-                // Liberar el descriptor antes de eliminar para compatibilidad con Windows
-                drop(lock_handle);
-                true
+                // Lock adquirido con éxito: Se retiene el handle abierto durante la eliminación
+                // para impedir cualquier carrera de adquisición por otro proceso
+                (true, Some(lock_handle))
             } else {
                 // Lock en uso activo: NO eliminar bajo ninguna circunstancia, incluso si > 15 min
-                false
+                (false, None)
             }
         } else {
             // Caso sin archivo de bloqueo: Solo limpiar si supera el umbral de 15 minutos
-            if let Ok(modified) = sym_meta.modified() {
+            let stale = if let Ok(modified) = sym_meta.modified() {
                 if let Ok(age) = now.duration_since(modified) {
                     age > stale_threshold
                 } else {
@@ -470,13 +477,15 @@ pub fn cleanup_stale_verification_temps() -> TemperaResult<usize> {
                 }
             } else {
                 false
-            }
+            };
+            (stale, None)
         };
 
         if should_delete {
             // Re-verificar identidad antes de eliminar para prevenir TOCTOU
             if let Ok(current_meta) = std::fs::symlink_metadata(&path) {
                 if current_meta.file_type().is_symlink() {
+                    drop(cleanup_lock_handle);
                     continue;
                 }
 
@@ -484,6 +493,7 @@ pub fn cleanup_stale_verification_temps() -> TemperaResult<usize> {
                 {
                     use std::os::unix::fs::MetadataExt;
                     if (current_meta.dev(), current_meta.ino()) != initial_dir_ident {
+                        drop(cleanup_lock_handle);
                         continue;
                     }
                 }
@@ -492,13 +502,18 @@ pub fn cleanup_stale_verification_temps() -> TemperaResult<usize> {
                 {
                     use std::os::windows::fs::MetadataExt;
                     if (current_meta.volume_serial_number(), current_meta.file_index()) != initial_dir_ident {
+                        drop(cleanup_lock_handle);
                         continue;
                     }
                 }
 
+                // En Windows, gracias a FILE_SHARE_DELETE, remove_file puede marcar y eliminar verify.lock
+                // mientras cleanup_lock_handle sigue abierto, impidiendo cualquier ventana TOCTOU.
                 if lock_path.exists() {
                     let _ = std::fs::remove_file(&lock_path);
                 }
+                drop(cleanup_lock_handle);
+
                 if std::fs::remove_dir_all(&path).is_ok() {
                     cleaned += 1;
                 }
@@ -857,7 +872,7 @@ pub fn verify_backup_integrity(backup_file_path: &Path) -> TemperaResult<bool> {
     let hash_pass2 = hasher_pass2.finalize();
     if hash_pass1 != hash_pass2 {
         return Err(TemperaError::Conflict(
-            "El contenido del archivo fuente fue modificado concurrentemente durante la copia".into(),
+            "Discrepancia en verificación criptográfica (Two-Pass SHA-256): el contenido copiado difiere de la segunda lectura del origen; archivo modificado concurrentemente".into(),
         ));
     }
 
