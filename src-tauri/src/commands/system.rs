@@ -89,16 +89,18 @@ pub fn get_system_stats(db: State<DbState>, session_token: Option<String>) -> Re
                        AND (loc.assigned_to_utc IS NULL OR loc.assigned_to_utc > r.recorded_at)
                      LEFT JOIN areas loc_a ON loc.area_id = loc_a.id
                      WHERE date(r.recorded_at) = date('now', 'localtime') AND r.is_deleted = 0
-                       AND (?1 = 1 OR EXISTS (
-                           SELECT 1 FROM user_authorization_scopes s
-                           WHERE s.user_id = ?2 AND s.is_active = 1
-                             AND (
-                                 s.scope_type = 'GLOBAL'
-                                 OR (s.scope_type = 'FACILITY' AND loc_a.facility_id IS NOT NULL AND loc_a.is_active = 1 AND s.facility_id = loc_a.facility_id)
-                                 OR (s.scope_type = 'AREA' AND loc.area_id IS NOT NULL AND loc_a.is_active = 1 AND s.area_id = loc.area_id)
-                                 OR (s.scope_type = 'EQUIPMENT' AND s.equipment_id = e.id)
-                                 OR (s.scope_type = 'POINT' AND s.measurement_point_id = t.id)
-                             )
+                       AND (?1 = 1 OR (
+                           loc.area_id IS NOT NULL AND loc_a.is_active = 1 AND EXISTS (
+                               SELECT 1 FROM user_authorization_scopes s
+                               WHERE s.user_id = ?2 AND s.is_active = 1
+                                 AND (
+                                     s.scope_type = 'GLOBAL'
+                                     OR (s.scope_type = 'FACILITY' AND s.facility_id = loc_a.facility_id)
+                                     OR (s.scope_type = 'AREA' AND s.area_id = loc.area_id)
+                                     OR (s.scope_type = 'EQUIPMENT' AND s.equipment_id = e.id)
+                                     OR (s.scope_type = 'POINT' AND s.measurement_point_id = t.id)
+                                 )
+                           )
                        ))",
                     params![is_global_flag, user_id],
                     |r| r.get(0),
@@ -115,16 +117,18 @@ pub fn get_system_stats(db: State<DbState>, session_token: Option<String>) -> Re
                        AND (loc.assigned_to_utc IS NULL OR loc.assigned_to_utc > i.detected_at)
                      LEFT JOIN areas loc_a ON loc.area_id = loc_a.id
                      WHERE i.status IN ('open', 'in_progress')
-                       AND (?1 = 1 OR EXISTS (
-                           SELECT 1 FROM user_authorization_scopes s
-                           WHERE s.user_id = ?2 AND s.is_active = 1
-                             AND (
-                                 s.scope_type = 'GLOBAL'
-                                 OR (s.scope_type = 'FACILITY' AND loc_a.facility_id IS NOT NULL AND loc_a.is_active = 1 AND s.facility_id = loc_a.facility_id)
-                                 OR (s.scope_type = 'AREA' AND loc.area_id IS NOT NULL AND loc_a.is_active = 1 AND s.area_id = loc.area_id)
-                                 OR (s.scope_type = 'EQUIPMENT' AND s.equipment_id = e.id)
-                                 OR (s.scope_type = 'POINT' AND s.measurement_point_id = t.id)
-                             )
+                       AND (?1 = 1 OR (
+                           loc.area_id IS NOT NULL AND loc_a.is_active = 1 AND EXISTS (
+                               SELECT 1 FROM user_authorization_scopes s
+                               WHERE s.user_id = ?2 AND s.is_active = 1
+                                 AND (
+                                     s.scope_type = 'GLOBAL'
+                                     OR (s.scope_type = 'FACILITY' AND s.facility_id = loc_a.facility_id)
+                                     OR (s.scope_type = 'AREA' AND s.area_id = loc.area_id)
+                                     OR (s.scope_type = 'EQUIPMENT' AND s.equipment_id = e.id)
+                                     OR (s.scope_type = 'POINT' AND s.measurement_point_id = t.id)
+                                 )
+                           )
                        ))",
                     params![is_global_flag, user_id],
                     |r| r.get(0),
@@ -180,16 +184,18 @@ pub fn get_recent_incidents(
               AND loc.assigned_from_utc <= i.detected_at
               AND (loc.assigned_to_utc IS NULL OR loc.assigned_to_utc > i.detected_at)
             LEFT JOIN areas loc_a ON loc.area_id = loc_a.id
-            WHERE (?1 = 1 OR EXISTS (
-                SELECT 1 FROM user_authorization_scopes s
-                WHERE s.user_id = ?2 AND s.is_active = 1
-                  AND (
-                      s.scope_type = 'GLOBAL'
-                      OR (s.scope_type = 'FACILITY' AND loc_a.facility_id IS NOT NULL AND loc_a.is_active = 1 AND s.facility_id = loc_a.facility_id)
-                      OR (s.scope_type = 'AREA' AND loc.area_id IS NOT NULL AND loc_a.is_active = 1 AND s.area_id = loc.area_id)
-                      OR (s.scope_type = 'EQUIPMENT' AND s.equipment_id = e.id)
-                      OR (s.scope_type = 'POINT' AND s.measurement_point_id = t.id)
-                  )
+            WHERE (?1 = 1 OR (
+                loc.area_id IS NOT NULL AND loc_a.is_active = 1 AND EXISTS (
+                    SELECT 1 FROM user_authorization_scopes s
+                    WHERE s.user_id = ?2 AND s.is_active = 1
+                      AND (
+                          s.scope_type = 'GLOBAL'
+                          OR (s.scope_type = 'FACILITY' AND s.facility_id = loc_a.facility_id)
+                          OR (s.scope_type = 'AREA' AND s.area_id = loc.area_id)
+                          OR (s.scope_type = 'EQUIPMENT' AND s.equipment_id = e.id)
+                          OR (s.scope_type = 'POINT' AND s.measurement_point_id = t.id)
+                      )
+                )
             ))
             ORDER BY i.detected_at DESC
             LIMIT ?3";
@@ -353,7 +359,7 @@ pub fn check_backup_integrity(
     })
     .map_err(|e| e.to_string())?;
 
-    // Protección estricta contra Path Traversal y manipulación de archivos:
+    // Protección estricta contra Path Traversal, sustitución (TOCTOU) y symlinks:
     // 1. Prohibir secuencias de escape de directorio '..'
     if file_path.contains("..") {
         return Err("Ruta de archivo no permitida: intento de path traversal detectado".to_string());
@@ -370,7 +376,7 @@ pub fn check_backup_integrity(
         backup_dir_canon.join(path)
     };
 
-    // 3. Validación de extensión permitida (.db, .bak, .sqlite)
+    // 3. Validación de extensión permitida (.db, .bak, .sqlite) insensible a mayúsculas
     let ext = resolved_path.extension()
         .and_then(|s| s.to_str())
         .map(|s| s.to_lowercase())
@@ -379,13 +385,31 @@ pub fn check_backup_integrity(
         return Err(format!("Extensión de archivo de respaldo no válida: '{}'. Se requiere .db, .bak o .sqlite", ext));
     }
 
-    // 4. Verificar que el archivo exista y esté canónicamente contenido dentro de db.backup_dir
-    let canonical_file = std::fs::canonicalize(&resolved_path)
+    // 4. Rechazar explícitamente enlaces simbólicos y tipos de archivo no regulares antes de canonicalizar
+    let pre_meta = std::fs::symlink_metadata(&resolved_path)
         .map_err(|e| format!("Archivo de respaldo no encontrado o inaccesible: {}", e))?;
+    if pre_meta.file_type().is_symlink() {
+        return Err("Acceso denegado: no se permiten enlaces simbólicos en archivos de respaldo".to_string());
+    }
+    if !pre_meta.is_file() {
+        return Err("Acceso denegado: el destino especificado no es un archivo regular".to_string());
+    }
+
+    // 5. Verificar que el archivo exista y esté canónicamente contenido dentro de db.backup_dir
+    let canonical_file = std::fs::canonicalize(&resolved_path)
+        .map_err(|e| format!("Archivo de respaldo no encontrado o inaccesible tras canonicalización: {}", e))?;
 
     if !canonical_file.starts_with(&backup_dir_canon) {
         return Err("Acceso denegado: el archivo especificado se encuentra fuera del directorio autorizado de respaldos".to_string());
     }
 
+    // 6. Validación post-canonicalización: re-verificar que la ruta canónica tampoco sea symlink ni directorio
+    let post_meta = std::fs::symlink_metadata(&canonical_file)
+        .map_err(|e| format!("Inaccesibilidad de metadatos en archivo canónico: {}", e))?;
+    if post_meta.file_type().is_symlink() || !post_meta.is_file() {
+        return Err("Acceso denegado: la ruta canónica no corresponde a un archivo regular válido".to_string());
+    }
+
+    // 7. Apertura y validación de integridad delegada a verify_backup_integrity
     backup::verify_backup_integrity(&canonical_file).map_err(|e| e.to_string())
 }

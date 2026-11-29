@@ -122,6 +122,13 @@ pub fn validate_actor_can_inspect_user(
     let actor_scopes = get_user_active_scope_assignments(conn, actor_user_id)?;
     let target_scopes = get_user_active_scope_assignments(conn, target_user_id)?;
 
+    // Si el actor no es Superadmin y carece de alcances activos, no tiene jurisdicción territorial u operativa
+    if actor_scopes.is_empty() {
+        return Err(TemperaError::Unauthorized(
+            "El administrador no posee alcances activos para ejercer jurisdicción".into(),
+        ));
+    }
+
     for ts in &target_scopes {
         let ts_resolved = ResolvedHierarchy {
             facility_id: ts.facility_id.clone(),

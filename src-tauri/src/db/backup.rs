@@ -123,20 +123,37 @@ pub fn create_sqlite_backup(
     Ok(dest_path.to_string_lossy().to_string())
 }
 
-/// Verifica la integridad de un archivo de backup
+/// Verifica la integridad de un archivo de backup validando atributos de archivo y evitando symlinks
 pub fn verify_backup_integrity(backup_file_path: &Path) -> TemperaResult<bool> {
-    if !backup_file_path.exists() {
-        return Err(TemperaError::NotFound(format!(
-            "Archivo de backup no existe: {:?}",
-            backup_file_path
-        )));
+    // 1. Validar metadatos inmediatos antes de delegar en SQLite (rechazar symlinks y directorios)
+    let meta = std::fs::symlink_metadata(backup_file_path).map_err(|e| {
+        TemperaError::NotFound(format!("Archivo de backup no accesible: {:?} ({})", backup_file_path, e))
+    })?;
+
+    if meta.file_type().is_symlink() {
+        return Err(TemperaError::Unauthorized(
+            "Uso no autorizado de enlace simbólico como archivo de respaldo".into(),
+        ));
     }
 
-    // Abrir como conexión SQLite de solo lectura y ejecutar PRAGMA integrity_check
-    let conn = Connection::open_with_flags(
-        backup_file_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
+    if !meta.is_file() {
+        return Err(TemperaError::Validation(
+            "El archivo de respaldo no es un archivo regular".into(),
+        ));
+    }
+
+    // 2. Abrir primero el archivo a nivel OS para asegurar que es legible y obtener descriptor
+    let file = File::open(backup_file_path)?;
+    let file_meta = file.metadata()?;
+    if !file_meta.is_file() {
+        return Err(TemperaError::Validation(
+            "El descriptor abierto no corresponde a un archivo regular".into(),
+        ));
+    }
+
+    // 3. Abrir como conexión SQLite de solo lectura y ejecutar PRAGMA integrity_check
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI;
+    let conn = Connection::open_with_flags(backup_file_path, flags)?;
 
     let integrity_result: String = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
 

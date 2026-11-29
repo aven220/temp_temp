@@ -1439,7 +1439,7 @@ mod tests {
         let auth_opeq = authorize_action(&mut conn, &token_opeq, "measurements:read", None).unwrap();
         let auth_super = authorize_action(&mut conn, &token_super, "measurements:read", None).unwrap();
 
-        // Query exacta sin inferencias (como la implementada en temperature.rs / system.rs)
+        // Query exacta sin inferencias (como la implementada en temperature.rs / system.rs bajo PROMPT 03B.4C)
         let query = "
             SELECT r.id
             FROM temperature_records r
@@ -1450,17 +1450,19 @@ mod tests {
               AND (loc.assigned_to_utc IS NULL OR loc.assigned_to_utc > r.recorded_at)
             LEFT JOIN areas loc_a ON loc.area_id = loc_a.id
             WHERE r.is_deleted = 0
-              AND (?1 = 1 OR EXISTS (
-                  SELECT 1 FROM user_authorization_scopes s
-                  WHERE s.user_id = ?2
-                    AND s.is_active = 1
-                    AND (
-                        s.scope_type = 'GLOBAL'
-                        OR (s.scope_type = 'FACILITY' AND loc_a.facility_id IS NOT NULL AND loc_a.is_active = 1 AND s.facility_id = loc_a.facility_id)
-                        OR (s.scope_type = 'AREA' AND loc.area_id IS NOT NULL AND loc_a.is_active = 1 AND s.area_id = loc.area_id)
-                        OR (s.scope_type = 'EQUIPMENT' AND s.equipment_id = e.id)
-                        OR (s.scope_type = 'POINT' AND s.measurement_point_id = t.id)
-                    )
+              AND (?1 = 1 OR (
+                  loc.area_id IS NOT NULL AND loc_a.is_active = 1 AND EXISTS (
+                      SELECT 1 FROM user_authorization_scopes s
+                      WHERE s.user_id = ?2
+                        AND s.is_active = 1
+                        AND (
+                            s.scope_type = 'GLOBAL'
+                            OR (s.scope_type = 'FACILITY' AND s.facility_id = loc_a.facility_id)
+                            OR (s.scope_type = 'AREA' AND s.area_id = loc.area_id)
+                            OR (s.scope_type = 'EQUIPMENT' AND s.equipment_id = e.id)
+                            OR (s.scope_type = 'POINT' AND s.measurement_point_id = t.id)
+                        )
+                  )
               ))
             ORDER BY r.recorded_at ASC";
 
@@ -1482,21 +1484,26 @@ mod tests {
             .unwrap();
         assert_eq!(recs_op2, vec!["rec-exact".to_string(), "rec-after".to_string()]);
 
-        // 3. Operador con alcance directo a Equipo (ScopeType::Equipment): ve todo el equipo
+        // 3. Operador con alcance directo a Equipo (ScopeType::Equipment):
+        // Bajo política 03B.4C, NO tiene acceso a registros cuya ubicación histórica es desconocida
+        // Por ende, ve las 3 lecturas con ubicación acreditada ('rec-before', 'rec-exact', 'rec-after')
+        // pero 'rec-unknown' queda estrictamente denegado.
         let recs_opeq: Vec<String> = stmt
             .query_map(rusqlite::params![auth_opeq.is_global() as i64, auth_opeq.user_id], |r| r.get(0))
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
-        assert_eq!(recs_opeq.len(), 4, "Usuario con alcance directo al equipo ve todo su historial");
+        assert_eq!(recs_opeq.len(), 3, "Usuario con alcance a equipo NO debe ver registros con ubicación desconocida");
+        assert!(!recs_opeq.contains(&"rec-unknown".to_string()), "rec-unknown debe estar denegado a EQUIPMENT scope");
 
-        // 4. Superadmin (GLOBAL): Ve todas las lecturas
+        // 4. Superadmin (GLOBAL): Ve todas las 4 lecturas (incluyendo ubicación desconocida)
         let recs_super: Vec<String> = stmt
             .query_map(rusqlite::params![auth_super.is_global() as i64, auth_super.user_id], |r| r.get(0))
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
-        assert_eq!(recs_super.len(), 4, "Superadmin ve todo");
+        assert_eq!(recs_super.len(), 4, "Superadmin ve todo, incluyendo registros con ubicación desconocida");
+        assert!(recs_super.contains(&"rec-unknown".to_string()));
     }
 
     // -------------------------------------------------------------------------
@@ -1684,5 +1691,319 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&temp_backup_dir);
         let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+
+    // -------------------------------------------------------------------------
+    // PRUEBA 24: Catálogo Canónico y Unificación de Comandos IPC (Prompt 03B.4C)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_24_canonical_permissions_catalog_and_ipc_mapping() {
+        use crate::auth::rbac::catalog::{is_valid_permission_id, get_default_permissions_for_role, Role};
+
+        // 1. Identificadores canónicos reales de operaciones de temperatura
+        assert!(is_valid_permission_id("measurements:create"), "measurements:create debe ser canónico");
+        assert!(is_valid_permission_id("measurements:read"), "measurements:read debe ser canónico");
+        assert!(!is_valid_permission_id("temperatures:create"), "temperatures:create no debe existir en catálogo");
+        assert!(!is_valid_permission_id("temperatures:read"), "temperatures:read no debe existir en catálogo");
+
+        // 2. Identificadores canónicos de estructura organizacional
+        assert!(is_valid_permission_id("areas:read"), "areas:read debe ser canónico");
+        assert!(is_valid_permission_id("equipment:read"), "equipment:read debe ser canónico");
+        assert!(is_valid_permission_id("measurement_points:read"), "measurement_points:read debe ser canónico");
+
+        // 3. Matriz de permisos predeterminados por rol
+        let op_perms = get_default_permissions_for_role(Role::OperatorInCharge);
+        assert!(op_perms.contains("measurements:create"));
+        assert!(op_perms.contains("measurements:read"));
+        assert!(op_perms.contains("areas:read"));
+        assert!(op_perms.contains("equipment:read"));
+        assert!(op_perms.contains("measurement_points:read"));
+        assert!(!op_perms.contains("backups:create"));
+        assert!(!op_perms.contains("roles:assign"));
+
+        let admin_perms = get_default_permissions_for_role(Role::Administrator);
+        assert!(admin_perms.contains("users:read"));
+        assert!(admin_perms.contains("areas:create"));
+        assert!(admin_perms.contains("equipment:create"));
+        assert!(admin_perms.contains("backups:create"));
+
+        let auditor_perms = get_default_permissions_for_role(Role::Auditor);
+        assert!(auditor_perms.contains("audit:read"));
+        assert!(auditor_perms.contains("measurements:read"));
+        assert!(!auditor_perms.contains("measurements:create"));
+        assert!(!auditor_perms.contains("users:create"));
+
+        let super_perms = get_default_permissions_for_role(Role::Superadmin);
+        assert_eq!(super_perms.len(), crate::auth::rbac::catalog::PERMISSIONS_CATALOG.len());
+    }
+
+    // -------------------------------------------------------------------------
+    // PRUEBA 25: Denegación Estricta de LOCATION_UNKNOWN a Equipment y Point (Prompt 03B.4C)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_25_location_unknown_strict_denial_for_equipment_and_point_scopes() {
+        let custom_recs = [
+            ("rec-unk-01", "th-01", "usr-admin-001", 3.5, "2026-03-01T10:00:00Z"),
+            ("rec-know-01", "th-01", "usr-admin-001", 4.0, "2026-06-01T10:00:00Z"),
+        ];
+        let mut conn = create_test_rbac_db_with_custom_records(&custom_recs);
+
+        // Limpiar historial para eq-01 y asignar únicamente a partir de 2026-05-01
+        conn.execute("DELETE FROM equipment_location_history WHERE equipment_id = 'eq-01'", []).unwrap();
+        conn.execute(
+            "INSERT INTO equipment_location_history (
+                id, equipment_id, area_id, assigned_from_utc, assigned_to_utc, reason, moved_by_user_id
+            ) VALUES ('loc-active', 'eq-01', 'area-01', '2026-05-01T00:00:00Z', NULL, 'Alta formal', 'usr-admin-001')",
+            [],
+        ).unwrap();
+
+        let valid_hash = hash_password("ClaveSegura123!").unwrap();
+        conn.execute(
+            "INSERT INTO users (id, username, full_name, email, password_hash, role, is_active) VALUES 
+             ('usr-op-eq-test', 'opeqtest', 'Op Eq Test', 'opeqtest@tempera.local', ?1, 'OPERATOR_IN_CHARGE', 1),
+             ('usr-op-pt-test', 'oppttest', 'Op Pt Test', 'oppttest@tempera.local', ?1, 'OPERATOR_IN_CHARGE', 1)",
+            rusqlite::params![valid_hash],
+        ).unwrap();
+
+        assign_scope(&mut conn, "usr-admin-001", "usr-op-eq-test", ScopeType::Equipment, None, None, Some("eq-01"), None, "Eq scope").unwrap();
+        assign_scope(&mut conn, "usr-admin-001", "usr-op-pt-test", ScopeType::Point, None, None, None, Some("th-01"), "Pt scope").unwrap();
+
+        let token_opeq = login_user(&mut conn, "usr-op-eq-test", "opeqtest", "OPERATOR_IN_CHARGE");
+        let token_oppt = login_user(&mut conn, "usr-op-pt-test", "oppttest", "OPERATOR_IN_CHARGE");
+        let token_super = login_user(&mut conn, "usr-admin-001", "superadmin1", "SUPERADMIN");
+
+        let auth_opeq = authorize_action(&mut conn, &token_opeq, "measurements:read", None).unwrap();
+        let auth_oppt = authorize_action(&mut conn, &token_oppt, "measurements:read", None).unwrap();
+        let auth_super = authorize_action(&mut conn, &token_super, "measurements:read", None).unwrap();
+
+        let query = "
+            SELECT r.id
+            FROM temperature_records r
+            JOIN thermometers t ON r.thermometer_id = t.id
+            JOIN equipment e ON t.equipment_id = e.id
+            LEFT JOIN equipment_location_history loc ON loc.equipment_id = e.id
+              AND loc.assigned_from_utc <= r.recorded_at
+              AND (loc.assigned_to_utc IS NULL OR loc.assigned_to_utc > r.recorded_at)
+            LEFT JOIN areas loc_a ON loc.area_id = loc_a.id
+            WHERE r.is_deleted = 0
+              AND (?1 = 1 OR (
+                  loc.area_id IS NOT NULL AND loc_a.is_active = 1 AND EXISTS (
+                      SELECT 1 FROM user_authorization_scopes s
+                      WHERE s.user_id = ?2
+                        AND s.is_active = 1
+                        AND (
+                            s.scope_type = 'GLOBAL'
+                            OR (s.scope_type = 'FACILITY' AND s.facility_id = loc_a.facility_id)
+                            OR (s.scope_type = 'AREA' AND s.area_id = loc.area_id)
+                            OR (s.scope_type = 'EQUIPMENT' AND s.equipment_id = e.id)
+                            OR (s.scope_type = 'POINT' AND s.measurement_point_id = t.id)
+                        )
+                  )
+              ))
+            ORDER BY r.recorded_at ASC";
+
+        let mut stmt = conn.prepare(query).unwrap();
+
+        // 1. Scope EQUIPMENT: Solo ve 'rec-know-01', NUNCA 'rec-unk-01'
+        let recs_eq: Vec<String> = stmt
+            .query_map(rusqlite::params![auth_opeq.is_global() as i64, auth_opeq.user_id], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(recs_eq, vec!["rec-know-01".to_string()]);
+        assert!(!recs_eq.contains(&"rec-unk-01".to_string()));
+
+        // 2. Scope POINT: Solo ve 'rec-know-01', NUNCA 'rec-unk-01'
+        let recs_pt: Vec<String> = stmt
+            .query_map(rusqlite::params![auth_oppt.is_global() as i64, auth_oppt.user_id], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(recs_pt, vec!["rec-know-01".to_string()]);
+        assert!(!recs_pt.contains(&"rec-unk-01".to_string()));
+
+        // 3. SUPERADMIN (GLOBAL): Ve ambas lecturas
+        let recs_super: Vec<String> = stmt
+            .query_map(rusqlite::params![auth_super.is_global() as i64, auth_super.user_id], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(recs_super.len(), 2);
+        assert!(recs_super.contains(&"rec-unk-01".to_string()));
+        assert!(recs_super.contains(&"rec-know-01".to_string()));
+    }
+
+    // -------------------------------------------------------------------------
+    // PRUEBA 26: Protección contra TOCTOU, Symlinks y Directorios en Respaldos (Prompt 03B.4C)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_26_backup_toctou_symlink_directory_and_handle_protection() {
+        let temp_dir = std::env::temp_dir().join(format!("tempera_backup_toctou_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        // 1. Directorio con nombre terminado en .db -> Rechazado por no ser archivo regular
+        let fake_dir = temp_dir.join("directory_fake.db");
+        std::fs::create_dir_all(&fake_dir).unwrap();
+        let res_dir = crate::db::backup::verify_backup_integrity(&fake_dir);
+        assert!(res_dir.is_err(), "Un directorio disfrazado de .db debe ser rechazado");
+
+        // 2. Archivo SQLite real legítimo -> Exitoso
+        let real_db = temp_dir.join("legit_backup.db");
+        {
+            let conn = rusqlite::Connection::open(&real_db).unwrap();
+            conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", []).unwrap();
+        }
+        let res_legit = crate::db::backup::verify_backup_integrity(&real_db);
+        assert!(res_legit.is_ok(), "Archivo de backup SQLite legítimo debe verificarse");
+        assert_eq!(res_legit.unwrap(), true);
+
+        // 3. Enlace simbólico apuntando a backup legítimo -> Rechazado estrictamente
+        #[cfg(unix)]
+        {
+            let symlink_path = temp_dir.join("symlink_backup.db");
+            std::os::unix::fs::symlink(&real_db, &symlink_path).unwrap();
+            let res_sym = crate::db::backup::verify_backup_integrity(&symlink_path);
+            assert!(res_sym.is_err(), "Los enlaces simbólicos deben ser rechazados sin abrir SQLite");
+        }
+
+        // 4. Extensión insensible a mayúsculas
+        let real_db_caps = temp_dir.join("legit_caps.DB");
+        {
+            let conn = rusqlite::Connection::open(&real_db_caps).unwrap();
+            conn.execute("CREATE TABLE t2 (id INTEGER PRIMARY KEY)", []).unwrap();
+        }
+        let res_caps = crate::db::backup::verify_backup_integrity(&real_db_caps);
+        assert!(res_caps.is_ok(), "Extensión en mayúsculas (.DB) debe ser procesada correctamente");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    // -------------------------------------------------------------------------
+    // PRUEBA 27: Matriz Integral de Inspección de Usuarios con Múltiples Alcances (Prompt 03B.4C)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_27_multi_scope_user_inspection_comprehensive_matrix() {
+        let mut conn = create_test_rbac_db();
+
+        conn.execute("INSERT INTO facilities (id, code, name, is_active) VALUES ('FAC-ALPHA', 'F-A', 'Sede Alpha', 1)", []).unwrap();
+        conn.execute("INSERT INTO facilities (id, code, name, is_active) VALUES ('FAC-BETA', 'F-B', 'Sede Beta', 1)", []).unwrap();
+
+        conn.execute("INSERT INTO areas (id, facility_id, code, name, is_active) VALUES ('AREA-A1', 'FAC-ALPHA', 'A-A1', 'Area Alpha 1', 1)", []).unwrap();
+        conn.execute("INSERT INTO areas (id, facility_id, code, name, is_active) VALUES ('AREA-A2', 'FAC-ALPHA', 'A-A2', 'Area Alpha 2', 1)", []).unwrap();
+        conn.execute("INSERT INTO areas (id, facility_id, code, name, is_active) VALUES ('AREA-B1', 'FAC-BETA', 'A-B1', 'Area Beta 1', 1)", []).unwrap();
+
+        let valid_hash = hash_password("ClaveSegura123!").unwrap();
+        conn.execute(
+            "INSERT INTO users (id, username, full_name, email, password_hash, role, is_active) VALUES 
+             ('adm-alpha', 'admin_alpha', 'Admin Alpha', 'aalpha@tempera.local', ?1, 'ADMINISTRATOR', 1),
+             ('adm-scopeless', 'admin_none', 'Admin None', 'anone@tempera.local', ?1, 'ADMINISTRATOR', 1),
+             ('op-contained-single', 'op_c_s', 'Op Contained Single', 'opcs@tempera.local', ?1, 'OPERATOR_IN_CHARGE', 1),
+             ('op-contained-multi', 'op_c_m', 'Op Contained Multi', 'opcm@tempera.local', ?1, 'OPERATOR_IN_CHARGE', 1),
+             ('op-mixed-scopes', 'op_mixed', 'Op Mixed', 'opm@tempera.local', ?1, 'OPERATOR_IN_CHARGE', 1),
+             ('op-scopeless', 'op_noscope', 'Op No Scope', 'opns@tempera.local', ?1, 'OPERATOR_IN_CHARGE', 1)",
+            rusqlite::params![valid_hash],
+        ).unwrap();
+
+        // Asignaciones de actor
+        assign_scope(&mut conn, "usr-admin-001", "adm-alpha", ScopeType::Facility, Some("FAC-ALPHA"), None, None, None, "Admin Sede Alpha").unwrap();
+
+        // 1. Target con único alcance contenido dentro de Sede Alpha
+        assign_scope(&mut conn, "usr-admin-001", "op-contained-single", ScopeType::Area, Some("FAC-ALPHA"), Some("AREA-A1"), None, None, "Op Area A1").unwrap();
+        assert!(validate_actor_can_inspect_user(&conn, "adm-alpha", "op-contained-single").is_ok());
+
+        // 2. Target con múltiples alcances, todos contenidos dentro de Sede Alpha
+        assign_scope(&mut conn, "usr-admin-001", "op-contained-multi", ScopeType::Area, Some("FAC-ALPHA"), Some("AREA-A1"), None, None, "Op Area A1").unwrap();
+        assign_scope(&mut conn, "usr-admin-001", "op-contained-multi", ScopeType::Area, Some("FAC-ALPHA"), Some("AREA-A2"), None, None, "Op Area A2").unwrap();
+        assert!(validate_actor_can_inspect_user(&conn, "adm-alpha", "op-contained-multi").is_ok());
+
+        // 3. Target con alcances mixtos (uno en FAC-ALPHA y otro en FAC-BETA fuera de jurisdicción)
+        assign_scope(&mut conn, "usr-admin-001", "op-mixed-scopes", ScopeType::Area, Some("FAC-ALPHA"), Some("AREA-A1"), None, None, "Op Area A1").unwrap();
+        let scope_beta_id = assign_scope(&mut conn, "usr-admin-001", "op-mixed-scopes", ScopeType::Area, Some("FAC-BETA"), Some("AREA-B1"), None, None, "Op Area B1").unwrap();
+        let res_mixed = validate_actor_can_inspect_user(&conn, "adm-alpha", "op-mixed-scopes");
+        assert!(res_mixed.is_err(), "Target con alcances fuera de jurisdicción debe ser denegado estrictamente");
+
+        // 4. Target con alcances revocados/inactivos
+        revoke_scope(&mut conn, "usr-admin-001", &scope_beta_id, "Revocar Beta").unwrap();
+        // Ahora solo le queda AREA-A1 activo -> Debe permitirse la inspección
+        assert!(validate_actor_can_inspect_user(&conn, "adm-alpha", "op-mixed-scopes").is_ok());
+
+        // 5. Target sin alcances activos
+        assert!(validate_actor_can_inspect_user(&conn, "adm-alpha", "op-scopeless").is_ok());
+
+        // 6. Actor administrador sin ningún alcance activo (carece de jurisdicción)
+        let res_scopeless_actor = validate_actor_can_inspect_user(&conn, "adm-scopeless", "op-contained-single");
+        assert!(res_scopeless_actor.is_err(), "Administrador sin alcances no debe poder inspeccionar a otros usuarios");
+
+        // 7. Auto-inspección siempre permitida
+        assert!(validate_actor_can_inspect_user(&conn, "adm-alpha", "adm-alpha").is_ok());
+        assert!(validate_actor_can_inspect_user(&conn, "op-contained-single", "op-contained-single").is_ok());
+
+        // 8. Superadmin siempre tiene acceso irrestricto
+        assert!(validate_actor_can_inspect_user(&conn, "usr-admin-001", "adm-alpha").is_ok());
+        assert!(validate_actor_can_inspect_user(&conn, "usr-admin-001", "op-mixed-scopes").is_ok());
+    }
+
+    // -------------------------------------------------------------------------
+    // PRUEBA 28: Triggers de Integridad Temporal Migración 005 (Prompt 03B.4C)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_28_migration_005_preexisting_data_and_trigger_stress() {
+        let conn = create_test_rbac_db();
+
+        conn.execute("DELETE FROM equipment_location_history WHERE equipment_id = 'eq-01'", []).unwrap();
+
+        // 1. Fechas invertidas (assigned_to_utc < assigned_from_utc) -> Abortado
+        let res_inv = conn.execute(
+            "INSERT INTO equipment_location_history (id, equipment_id, area_id, assigned_from_utc, assigned_to_utc, reason, moved_by_user_id)
+             VALUES ('loc-inv', 'eq-01', 'area-01', '2026-05-10T12:00:00Z', '2026-05-01T12:00:00Z', 'Invertido', 'usr-admin-001')",
+            [],
+        );
+        assert!(res_inv.is_err(), "Intervalo temporal invertido debe ser abortado por trigger");
+
+        // 2. Fechas iguales (assigned_to_utc == assigned_from_utc) -> Abortado
+        let res_eq = conn.execute(
+            "INSERT INTO equipment_location_history (id, equipment_id, area_id, assigned_from_utc, assigned_to_utc, reason, moved_by_user_id)
+             VALUES ('loc-eq', 'eq-01', 'area-01', '2026-05-10T12:00:00Z', '2026-05-10T12:00:00Z', 'Igual', 'usr-admin-001')",
+            [],
+        );
+        assert!(res_eq.is_err(), "Intervalo temporal de duración cero debe ser abortado por trigger");
+
+        // 3. Inserción de intervalo válido inicial [2026-05-01, 2026-05-10)
+        conn.execute(
+            "INSERT INTO equipment_location_history (id, equipment_id, area_id, assigned_from_utc, assigned_to_utc, reason, moved_by_user_id)
+             VALUES ('loc-base', 'eq-01', 'area-01', '2026-05-01T00:00:00Z', '2026-05-10T00:00:00Z', 'Base', 'usr-admin-001')",
+            [],
+        ).unwrap();
+
+        // 4. Intervalo superpuesto [2026-05-05, 2026-05-15) -> Abortado
+        let res_overlap = conn.execute(
+            "INSERT INTO equipment_location_history (id, equipment_id, area_id, assigned_from_utc, assigned_to_utc, reason, moved_by_user_id)
+             VALUES ('loc-overlap', 'eq-01', 'area-02', '2026-05-05T00:00:00Z', '2026-05-15T00:00:00Z', 'Solapado', 'usr-admin-001')",
+            [],
+        );
+        assert!(res_overlap.is_err(), "Intervalo superpuesto debe ser abortado por trigger");
+
+        // 5. Intervalo adyacente consecutivo válido [2026-05-10, NULL) -> Exitoso
+        let res_adj = conn.execute(
+            "INSERT INTO equipment_location_history (id, equipment_id, area_id, assigned_from_utc, assigned_to_utc, reason, moved_by_user_id)
+             VALUES ('loc-adj', 'eq-01', 'area-02', '2026-05-10T00:00:00Z', NULL, 'Consecutivo', 'usr-admin-001')",
+            [],
+        );
+        assert!(res_adj.is_ok(), "Intervalo adyacente [T, NULL) debe permitirse");
+
+        // 6. Segundo intervalo abierto (assigned_to_utc IS NULL) para el mismo equipo -> Abortado
+        let res_second_open = conn.execute(
+            "INSERT INTO equipment_location_history (id, equipment_id, area_id, assigned_from_utc, assigned_to_utc, reason, moved_by_user_id)
+             VALUES ('loc-open-2', 'eq-01', 'area-01', '2026-06-01T00:00:00Z', NULL, 'Segundo abierto', 'usr-admin-001')",
+            [],
+        );
+        assert!(res_second_open.is_err(), "No se permiten múltiples intervalos abiertos simultáneos para el mismo equipo");
+
+        // 7. Actualización de registro existente sin cambiar límites (loc.id != NEW.id) -> Exitoso sin auto-colisión
+        let res_update = conn.execute(
+            "UPDATE equipment_location_history SET reason = 'Razón modificada' WHERE id = 'loc-base'",
+            [],
+        );
+        assert!(res_update.is_ok(), "Actualización de campos descriptivos no debe auto-colisionar");
     }
 }

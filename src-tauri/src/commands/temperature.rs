@@ -171,17 +171,19 @@ pub fn get_recent_records(
               AND (loc.assigned_to_utc IS NULL OR loc.assigned_to_utc > r.recorded_at)
             LEFT JOIN areas loc_a ON loc.area_id = loc_a.id
             WHERE r.is_deleted = 0
-              AND (?1 = 1 OR EXISTS (
-                  SELECT 1 FROM user_authorization_scopes s
-                  WHERE s.user_id = ?2
-                    AND s.is_active = 1
-                    AND (
-                        s.scope_type = 'GLOBAL'
-                        OR (s.scope_type = 'FACILITY' AND loc_a.facility_id IS NOT NULL AND loc_a.is_active = 1 AND s.facility_id = loc_a.facility_id)
-                        OR (s.scope_type = 'AREA' AND loc.area_id IS NOT NULL AND loc_a.is_active = 1 AND s.area_id = loc.area_id)
-                        OR (s.scope_type = 'EQUIPMENT' AND s.equipment_id = e.id)
-                        OR (s.scope_type = 'POINT' AND s.measurement_point_id = t.id)
-                    )
+              AND (?1 = 1 OR (
+                  loc.area_id IS NOT NULL AND loc_a.is_active = 1 AND EXISTS (
+                      SELECT 1 FROM user_authorization_scopes s
+                      WHERE s.user_id = ?2
+                        AND s.is_active = 1
+                        AND (
+                            s.scope_type = 'GLOBAL'
+                            OR (s.scope_type = 'FACILITY' AND s.facility_id = loc_a.facility_id)
+                            OR (s.scope_type = 'AREA' AND s.area_id = loc.area_id)
+                            OR (s.scope_type = 'EQUIPMENT' AND s.equipment_id = e.id)
+                            OR (s.scope_type = 'POINT' AND s.measurement_point_id = t.id)
+                        )
+                  )
               ))
             ORDER BY r.recorded_at DESC
             LIMIT ?3";
