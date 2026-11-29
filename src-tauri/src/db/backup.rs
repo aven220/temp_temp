@@ -823,7 +823,7 @@ pub fn verify_backup_integrity(backup_file_path: &Path) -> TemperaResult<bool> {
     let initial_path_ident = {
         use std::os::windows::io::AsRawHandle;
         windows_security::get_file_identity_from_handle(src_file.as_raw_handle())
-            .map_err(|e| TemperaError::Internal(format!("Error obteniendo identidad inicial del respaldo: {}", e)))?
+            .map_err(|e| TemperaError::System(format!("Error obteniendo identidad inicial del respaldo: {}", e)))?
     };
 
     // En Unix, aplicar bloqueo consultivo compartido (LOCK_SH) frente a escritores cooperativos
@@ -1032,7 +1032,7 @@ pub fn verify_backup_integrity(backup_file_path: &Path) -> TemperaResult<bool> {
     {
         use std::os::windows::io::AsRawHandle;
         let recheck_ident = windows_security::get_file_identity_from_handle(recheck_file.as_raw_handle())
-            .map_err(|e| TemperaError::Internal(format!("Error obteniendo identidad en recheck del respaldo: {}", e)))?;
+            .map_err(|e| TemperaError::System(format!("Error obteniendo identidad en recheck del respaldo: {}", e)))?;
         if recheck_ident != initial_path_ident {
             return Err(TemperaError::Conflict(
                 "El archivo en la ruta original fue sustituido en disco durante la verificación".into(),
