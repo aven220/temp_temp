@@ -7,6 +7,7 @@ use uuid::Uuid;
 use crate::error::{TemperaError, TemperaResult};
 
 #[cfg(windows)]
+#[allow(non_camel_case_types)]
 pub mod windows_security {
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
@@ -17,12 +18,33 @@ pub mod windows_security {
     type LPCWSTR = *const u16;
     type PSECURITY_DESCRIPTOR = *mut std::ffi::c_void;
     type PACL = *mut std::ffi::c_void;
+    type HANDLE = *mut std::ffi::c_void;
 
     #[repr(C)]
     pub struct SECURITY_ATTRIBUTES {
         pub nLength: DWORD,
         pub lpSecurityDescriptor: LPVOID,
         pub bInheritHandle: BOOL,
+    }
+
+    #[repr(C)]
+    pub struct FILETIME {
+        pub dwLowDateTime: DWORD,
+        pub dwHighDateTime: DWORD,
+    }
+
+    #[repr(C)]
+    pub struct BY_HANDLE_FILE_INFORMATION {
+        pub dwFileAttributes: DWORD,
+        pub ftCreationTime: FILETIME,
+        pub ftLastAccessTime: FILETIME,
+        pub ftLastWriteTime: FILETIME,
+        pub dwVolumeSerialNumber: DWORD,
+        pub nFileSizeHigh: DWORD,
+        pub nFileSizeLow: DWORD,
+        pub nNumberOfLinks: DWORD,
+        pub nFileIndexHigh: DWORD,
+        pub nFileIndexLow: DWORD,
     }
 
     const SDDL_REVISION_1: DWORD = 1;
@@ -65,6 +87,63 @@ pub mod windows_security {
             lpSecurityAttributes: *mut SECURITY_ATTRIBUTES,
         ) -> BOOL;
         fn GetLastError() -> DWORD;
+        fn GetFileInformationByHandle(
+            hFile: HANDLE,
+            lpFileInformation: *mut BY_HANDLE_FILE_INFORMATION,
+        ) -> BOOL;
+        fn CloseHandle(hObject: HANDLE) -> BOOL;
+        fn CreateFileW(
+            lpFileName: LPCWSTR,
+            dwDesiredAccess: DWORD,
+            dwShareMode: DWORD,
+            lpSecurityAttributes: *mut SECURITY_ATTRIBUTES,
+            dwCreationDisposition: DWORD,
+            dwFlagsAndAttributes: DWORD,
+            hTemplateFile: HANDLE,
+        ) -> HANDLE;
+    }
+
+    pub fn get_file_identity_from_handle(raw_handle: std::os::windows::io::RawHandle) -> Result<(u32, u64), String> {
+        unsafe {
+            let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+            let ok = GetFileInformationByHandle(raw_handle as HANDLE, &mut info);
+            if ok != 0 {
+                let index = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+                Ok((info.dwVolumeSerialNumber, index))
+            } else {
+                Err(format!("GetFileInformationByHandle falló con error: {}", GetLastError()))
+            }
+        }
+    }
+
+    pub fn get_file_identity_by_path(path: &Path) -> Result<(u32, u64), String> {
+        let path_w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        const FILE_READ_ATTRIBUTES: DWORD = 0x0080;
+        const FILE_SHARE_READ: DWORD = 0x00000001;
+        const FILE_SHARE_WRITE: DWORD = 0x00000002;
+        const FILE_SHARE_DELETE: DWORD = 0x00000004;
+        const OPEN_EXISTING: DWORD = 3;
+        const FILE_FLAG_BACKUP_SEMANTICS: DWORD = 0x02000000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: DWORD = 0x00200000;
+        const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
+
+        unsafe {
+            let h = CreateFileW(
+                path_w.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            );
+            if h == INVALID_HANDLE_VALUE {
+                return Err(format!("CreateFileW para identidad falló con error: {}", GetLastError()));
+            }
+            let res = get_file_identity_from_handle(h as _);
+            CloseHandle(h);
+            res
+        }
     }
 
     // SDDL: DACL protegida (D:P) sin herencia de %TEMP%, con Full Access (FA),
@@ -451,9 +530,9 @@ pub fn cleanup_stale_verification_temps() -> TemperaResult<usize> {
         };
 
         #[cfg(windows)]
-        let initial_dir_ident = {
-            use std::os::windows::fs::MetadataExt;
-            (sym_meta.volume_serial_number(), sym_meta.file_index())
+        let initial_dir_ident = match windows_security::get_file_identity_by_path(&path) {
+            Ok(ident) => ident,
+            Err(_) => continue,
         };
 
         let lock_path = path.join("verify.lock");
@@ -500,10 +579,12 @@ pub fn cleanup_stale_verification_temps() -> TemperaResult<usize> {
 
                 #[cfg(windows)]
                 {
-                    use std::os::windows::fs::MetadataExt;
-                    if (current_meta.volume_serial_number(), current_meta.file_index()) != initial_dir_ident {
-                        drop(cleanup_lock_handle);
-                        continue;
+                    match windows_security::get_file_identity_by_path(&path) {
+                        Ok(curr_ident) if curr_ident == initial_dir_ident => {}
+                        _ => {
+                            drop(cleanup_lock_handle);
+                            continue;
+                        }
                     }
                 }
 
@@ -643,7 +724,7 @@ pub fn create_sqlite_backup(
 
 /// Abre el archivo fuente de respaldo con flags nativas por plataforma que impiden
 /// seguir enlaces simbólicos o puntos de reanálisis durante la apertura misma.
-fn open_backup_source_file(backup_file_path: &Path) -> TemperaResult<File> {
+pub(crate) fn open_backup_source_file(backup_file_path: &Path) -> TemperaResult<File> {
     let mut open_opts = std::fs::OpenOptions::new();
     open_opts.read(true);
 
@@ -740,8 +821,9 @@ pub fn verify_backup_integrity(backup_file_path: &Path) -> TemperaResult<bool> {
 
     #[cfg(windows)]
     let initial_path_ident = {
-        use std::os::windows::fs::MetadataExt;
-        (meta_before.volume_serial_number(), meta_before.file_index())
+        use std::os::windows::io::AsRawHandle;
+        windows_security::get_file_identity_from_handle(src_file.as_raw_handle())
+            .map_err(|e| TemperaError::Internal(format!("Error obteniendo identidad inicial del respaldo: {}", e)))?
     };
 
     // En Unix, aplicar bloqueo consultivo compartido (LOCK_SH) frente a escritores cooperativos
@@ -948,8 +1030,9 @@ pub fn verify_backup_integrity(backup_file_path: &Path) -> TemperaResult<bool> {
 
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        let recheck_ident = (recheck_meta.volume_serial_number(), recheck_meta.file_index());
+        use std::os::windows::io::AsRawHandle;
+        let recheck_ident = windows_security::get_file_identity_from_handle(recheck_file.as_raw_handle())
+            .map_err(|e| TemperaError::Internal(format!("Error obteniendo identidad en recheck del respaldo: {}", e)))?;
         if recheck_ident != initial_path_ident {
             return Err(TemperaError::Conflict(
                 "El archivo en la ruta original fue sustituido en disco durante la verificación".into(),
