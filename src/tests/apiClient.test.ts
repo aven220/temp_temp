@@ -1,7 +1,8 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { temperatureService } from '@/services/temperatureService';
 import { equipmentService } from '@/services/equipmentService';
 import { systemService } from '@/services/systemService';
+import { MockDevelopmentApi, TauriDesktopApi } from '@/services/apiClient';
 
 describe('TEMPERA Servicios y Capa de Abstracción de API', () => {
   it('debe obtener las estadísticas del sistema sin error', async () => {
@@ -47,5 +48,74 @@ describe('TEMPERA Servicios y Capa de Abstracción de API', () => {
     expect(backupPath).toBeDefined();
     const isIntegrityOk = await systemService.checkBackupIntegrity(backupPath);
     expect(isIntegrityOk).toBe(true);
+  });
+
+  describe('MockDevelopmentApi — Comandos de Autenticación', () => {
+    it('debe autenticar usuarios canónicos y mantener sesión en memoria', async () => {
+      const mockApi = new MockDevelopmentApi();
+
+      const loginRes = await mockApi.login('superadmin', 'Tempera2026!');
+      expect(loginRes.success).toBe(true);
+      expect(loginRes.session_token).toBeTruthy();
+      expect(loginRes.user?.username).toBe('superadmin');
+      expect(loginRes.user?.full_name).toBe('Administrador Principal');
+
+      const validateRes = await mockApi.validateSession(loginRes.session_token!);
+      expect(validateRes.is_valid).toBe(true);
+      expect(validateRes.user?.username).toBe('superadmin');
+
+      const logoutRes = await mockApi.logout(loginRes.session_token!);
+      expect(logoutRes.success).toBe(true);
+
+      const postLogoutValidate = await mockApi.validateSession(loginRes.session_token!);
+      expect(postLogoutValidate.is_valid).toBe(false);
+      expect(postLogoutValidate.reason).toBe('Sesión no válida o inexistente.');
+    });
+
+    it('debe rechazar usuarios desconocidos o contraseñas inválidas con error genérico', async () => {
+      const mockApi = new MockDevelopmentApi();
+
+      const resUnknown = await mockApi.login('usuario_inexistente', 'Tempera2026!');
+      expect(resUnknown.success).toBe(false);
+      expect(resUnknown.error_message).toBe('Credenciales no válidas o acceso restringido.');
+
+      const resBadPass = await mockApi.login('operario1', 'wrong_password');
+      expect(resBadPass.success).toBe(false);
+      expect(resBadPass.error_message).toBe('Credenciales no válidas o acceso restringido.');
+    });
+  });
+
+  describe('TauriDesktopApi — Invocación IPC', () => {
+    it('debe invocar los comandos IPC nativos de Tauri correspondientes', async () => {
+      const mockInvoke = vi.fn();
+      vi.doMock('@tauri-apps/api/core', () => ({
+        invoke: mockInvoke,
+      }));
+
+      const desktopApi = new TauriDesktopApi();
+
+      mockInvoke.mockResolvedValueOnce({
+        success: true,
+        session_token: 'tauri-token-abc',
+        user: { username: 'operario1', full_name: 'Operario', must_change_password: false },
+      });
+
+      const loginRes = await desktopApi.login('operario1', 'Tempera2026!');
+      expect(mockInvoke).toHaveBeenCalledWith('login', { username: 'operario1', password: 'Tempera2026!' });
+      expect(loginRes.success).toBe(true);
+      expect(loginRes.session_token).toBe('tauri-token-abc');
+
+      mockInvoke.mockResolvedValueOnce({ is_valid: true, user: { username: 'operario1' } });
+      const validateRes = await desktopApi.validateSession('tauri-token-abc');
+      expect(mockInvoke).toHaveBeenCalledWith('validate_session', { sessionToken: 'tauri-token-abc' });
+      expect(validateRes.is_valid).toBe(true);
+
+      mockInvoke.mockResolvedValueOnce({ success: true, message: 'Sesión cerrada satisfactoriamente.' });
+      const logoutRes = await desktopApi.logout('tauri-token-abc');
+      expect(mockInvoke).toHaveBeenCalledWith('logout', { sessionToken: 'tauri-token-abc' });
+      expect(logoutRes.success).toBe(true);
+
+      vi.doUnmock('@tauri-apps/api/core');
+    });
   });
 });

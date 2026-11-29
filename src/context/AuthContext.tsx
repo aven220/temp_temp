@@ -1,0 +1,356 @@
+// ==============================================================================
+// TEMPERA — CONTEXTO GLOBAL DE AUTENTICACIÓN Y GESTIÓN DE SESIÓN
+// Principios: Autoridad en backend, token exclusivamente en memoria,
+// mitigación de ataques de concurrencia y temporización reactiva.
+// ==============================================================================
+
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
+import type { VerifiedUserSummary } from '@/core/authTypes';
+import { api as defaultApi, type ITemperaApi } from '@/services/apiClient';
+
+// Tiempos canónicos del sistema de autenticación de TEMPERA
+export const CANONICAL_IDLE_TIMEOUT_MS = 15 * 60 * 1000; // 15 minutos de inactividad
+export const CANONICAL_ABSOLUTE_TIMEOUT_MS = 8 * 60 * 60 * 1000; // 8 horas límite absoluto
+const DEFAULT_CHECK_INTERVAL_MS = 5 * 1000; // Verificación interna cada 5s
+const ACTIVITY_THROTTLE_MS = 2 * 1000; // Limitar eventos de actividad a 1 cada 2s
+
+export type AuthStatus =
+  | 'initializing'
+  | 'unauthenticated'
+  | 'authenticating'
+  | 'authenticated'
+  | 'logging_out'
+  | 'session_expired'
+  | 'error';
+
+export interface AuthContextValue {
+  status: AuthStatus;
+  user: VerifiedUserSummary | null;
+  error: string | null;
+  expirationReason: string | null;
+  isPasswordChangeRequired: boolean;
+  login: (username: string, password: string) => Promise<{ success: boolean; error?: string }>;
+  logout: () => Promise<void>;
+  validateSession: () => Promise<boolean>;
+  resetError: () => void;
+  /**
+   * Provee acceso al token activo de sesión para llamadas IPC autorizadas.
+   * El token NUNCA se persiste en localStorage, sessionStorage ni cookies.
+   */
+  getSessionToken: () => string | null;
+}
+
+export interface AuthProviderProps {
+  children: React.ReactNode;
+  apiClient?: ITemperaApi;
+  idleTimeoutMs?: number;
+  absoluteTimeoutMs?: number;
+  checkIntervalMs?: number;
+}
+
+const AuthContext = createContext<AuthContextValue | null>(null);
+
+export const AuthProvider: React.FC<AuthProviderProps> = ({
+  children,
+  apiClient = defaultApi,
+  idleTimeoutMs = CANONICAL_IDLE_TIMEOUT_MS,
+  absoluteTimeoutMs = CANONICAL_ABSOLUTE_TIMEOUT_MS,
+  checkIntervalMs = DEFAULT_CHECK_INTERVAL_MS,
+}) => {
+  const [status, setStatus] = useState<AuthStatus>('unauthenticated');
+  const [user, setUser] = useState<VerifiedUserSummary | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [expirationReason, setExpirationReason] = useState<string | null>(null);
+
+  // 1. Almacenamiento seguro en memoria (NUNCA expuesto a storage ni persistido)
+  const tokenRef = useRef<string | null>(null);
+
+  // 2. Control de concurrencia y secuencias de operación (Late IPC responses protection)
+  const opSeqRef = useRef<number>(0);
+  const isAuthenticatingRef = useRef<boolean>(false);
+  const isLoggingOutRef = useRef<boolean>(false);
+
+  // 3. Temporizadores y seguimiento de inactividad
+  const lastActivityTimestampRef = useRef<number>(Date.now());
+  const sessionStartTimestampRef = useRef<number>(0);
+  const lastThrottleTimestampRef = useRef<number>(0);
+  const checkIntervalTimerRef = useRef<NodeJS.Timeout | null>(null);
+
+  // Función para limpiar todos los temporizadores activos
+  const clearSessionTimers = useCallback(() => {
+    if (checkIntervalTimerRef.current) {
+      clearInterval(checkIntervalTimerRef.current);
+      checkIntervalTimerRef.current = null;
+    }
+  }, []);
+
+  // Función interna de purga forzada de sesión en memoria
+  const purgeLocalSession = useCallback(
+    (newStatus: AuthStatus, reason: string | null = null) => {
+      clearSessionTimers();
+      tokenRef.current = null;
+      setUser(null);
+      setExpirationReason(reason);
+      setStatus(newStatus);
+    },
+    [clearSessionTimers]
+  );
+
+  // Manejador centralizado de expiración (Inactividad o Tiempo Absoluto)
+  const handleExpiration = useCallback(
+    (reason: string) => {
+      const activeToken = tokenRef.current;
+      purgeLocalSession('session_expired', reason);
+
+      // Notificación IPC opcional (no bloqueante, fallo ignorado)
+      if (activeToken) {
+        apiClient.logout(activeToken).catch(() => {
+          // Fallo ignorado de forma segura, la sesión local ya fue purgada
+        });
+      }
+    },
+    [apiClient, purgeLocalSession]
+  );
+
+  // Verificación periódica del estado de expiración
+  useEffect(() => {
+    if (status !== 'authenticated') {
+      clearSessionTimers();
+      return;
+    }
+
+    const checkInterval = setInterval(() => {
+      const now = Date.now();
+
+      // 1. Verificar inactividad del usuario
+      const idleElapsed = now - lastActivityTimestampRef.current;
+      if (idleElapsed >= idleTimeoutMs) {
+        handleExpiration('Sesión expirada por inactividad.');
+        return;
+      }
+
+      // 2. Verificar límite absoluto de sesión
+      const absoluteElapsed = now - sessionStartTimestampRef.current;
+      if (absoluteElapsed >= absoluteTimeoutMs) {
+        handleExpiration('Sesión expirada por duración máxima de turno (8 horas).');
+        return;
+      }
+    }, checkIntervalMs);
+
+    checkIntervalTimerRef.current = checkInterval;
+
+    return () => {
+      clearInterval(checkInterval);
+    };
+  }, [status, idleTimeoutMs, absoluteTimeoutMs, checkIntervalMs, handleExpiration, clearSessionTimers]);
+
+  // Registro de listeners de actividad del usuario con throttling
+  useEffect(() => {
+    if (status !== 'authenticated') {
+      return;
+    }
+
+    const handleUserActivity = () => {
+      const now = Date.now();
+      if (now - lastThrottleTimestampRef.current > ACTIVITY_THROTTLE_MS) {
+        lastThrottleTimestampRef.current = now;
+        lastActivityTimestampRef.current = now;
+      }
+    };
+
+    const activityEvents = ['mousemove', 'keydown', 'click', 'scroll', 'touchstart'];
+    activityEvents.forEach((event) => {
+      window.addEventListener(event, handleUserActivity, { passive: true });
+    });
+
+    return () => {
+      activityEvents.forEach((event) => {
+        window.removeEventListener(event, handleUserActivity);
+      });
+    };
+  }, [status]);
+
+  // Limpieza integral al desmontar el componente (seguridad frente a StrictMode)
+  useEffect(() => {
+    return () => {
+      clearSessionTimers();
+    };
+  }, [clearSessionTimers]);
+
+  // Operación: Iniciar Sesión (Login)
+  const login = useCallback(
+    async (
+      username: string,
+      password: string
+    ): Promise<{ success: boolean; error?: string }> => {
+      // 1. Prevenir envíos concurrentes o conflicto con logout en curso
+      if (isAuthenticatingRef.current || isLoggingOutRef.current) {
+        return {
+          success: false,
+          error: 'Ya existe una operación de autenticación en curso.',
+        };
+      }
+
+      // 2. Validación de datos mínimos requeridos
+      const trimmedUser = username.trim();
+      if (!trimmedUser || !password) {
+        const validationError = 'Debe ingresar nombre de usuario y contraseña.';
+        setError(validationError);
+        setStatus('error');
+        return { success: false, error: validationError };
+      }
+
+      // 3. Establecer estado y capturar ID de secuencia de operación
+      const currentOpId = ++opSeqRef.current;
+      isAuthenticatingRef.current = true;
+      setStatus('authenticating');
+      setError(null);
+      setExpirationReason(null);
+
+      try {
+        const response = await apiClient.login(trimmedUser, password);
+
+        // 4. Protección contra respuestas tardías o invalidación prematura
+        if (opSeqRef.current !== currentOpId || isLoggingOutRef.current) {
+          // Si otra operación inició o hubo un logout mientras esta llamada respondía, descartar
+          return { success: false, error: 'Operación cancelada.' };
+        }
+
+        if (response.success && response.session_token && response.user) {
+          // Guardar exclusivamente en memoria
+          tokenRef.current = response.session_token;
+          setUser(response.user);
+
+          // Inicializar marcas de tiempo de expiración
+          const now = Date.now();
+          sessionStartTimestampRef.current = now;
+          lastActivityTimestampRef.current = now;
+          lastThrottleTimestampRef.current = now;
+
+          setStatus('authenticated');
+          setError(null);
+          return { success: true };
+        } else {
+          // Error neutral devuelto por el backend
+          const errMsg = response.error_message || 'Credenciales no válidas o acceso restringido.';
+          purgeLocalSession('error');
+          setError(errMsg);
+          return { success: false, error: errMsg };
+        }
+      } catch (err) {
+        if (opSeqRef.current !== currentOpId) {
+          return { success: false, error: 'Operación cancelada.' };
+        }
+        const errMsg =
+          typeof err === 'string'
+            ? err
+            : (err as Error)?.message || 'Error técnico durante el inicio de sesión.';
+        purgeLocalSession('error');
+        setError(errMsg);
+        return { success: false, error: errMsg };
+      } finally {
+        isAuthenticatingRef.current = false;
+      }
+    },
+    [apiClient, purgeLocalSession]
+  );
+
+  // Operación: Cerrar Sesión (Logout)
+  const logout = useCallback(async (): Promise<void> => {
+    // 1. Invalidar inmediatamente cualquier operación concurrente en curso
+    ++opSeqRef.current;
+    isLoggingOutRef.current = true;
+    const tokenToRevoke = tokenRef.current;
+
+    // 2. Purgar inmediatamente el estado y datos de memoria del cliente
+    purgeLocalSession('logging_out');
+
+    try {
+      if (tokenToRevoke) {
+        await apiClient.logout(tokenToRevoke);
+      }
+    } catch (err) {
+      // Registrar de forma genérica sin reactivar la sesión
+      console.warn('[TEMPERA Auth] Error en revocación remota de sesión:', err);
+    } finally {
+      // 3. Garantizar que la sesión local jamás se restaura ante fallo de backend
+      tokenRef.current = null;
+      setUser(null);
+      setError(null);
+      setExpirationReason(null);
+      isLoggingOutRef.current = false;
+      setStatus('unauthenticated');
+    }
+  }, [apiClient, purgeLocalSession]);
+
+  // Operación: Validar Sesión Activa (IPC al backend)
+  const validateSession = useCallback(async (): Promise<boolean> => {
+    const activeToken = tokenRef.current;
+    if (!activeToken || status !== 'authenticated') {
+      purgeLocalSession('unauthenticated');
+      return false;
+    }
+
+    try {
+      const res = await apiClient.validateSession(activeToken);
+      if (res.is_valid && res.user) {
+        // Renovar marca de inactividad local
+        lastActivityTimestampRef.current = Date.now();
+        setUser(res.user);
+        return true;
+      } else {
+        // Sesión rechazada por el backend (inactiva, revocada o en cuarentena)
+        const reason = res.reason || 'Sesión no válida o expirada.';
+        handleExpiration(reason);
+        return false;
+      }
+    } catch {
+      // Fallo de comunicación o rechazo backend
+      handleExpiration('Error de comunicación al validar la sesión.');
+      return false;
+    }
+  }, [apiClient, status, handleExpiration, purgeLocalSession]);
+
+  const resetError = useCallback(() => {
+    setError(null);
+    if (status === 'error') {
+      setStatus('unauthenticated');
+    }
+  }, [status]);
+
+  const getSessionToken = useCallback((): string | null => {
+    return tokenRef.current;
+  }, []);
+
+  const isPasswordChangeRequired = user?.must_change_password === true;
+
+  const contextValue: AuthContextValue = {
+    status,
+    user,
+    error,
+    expirationReason,
+    isPasswordChangeRequired,
+    login,
+    logout,
+    validateSession,
+    resetError,
+    getSessionToken,
+  };
+
+  return <AuthContext.Provider value={contextValue}>{children}</AuthContext.Provider>;
+};
+
+export const useAuth = (): AuthContextValue => {
+  const context = useContext(AuthContext);
+  if (!context) {
+    throw new Error('useAuth debe ser utilizado dentro de un AuthProvider');
+  }
+  return context;
+};

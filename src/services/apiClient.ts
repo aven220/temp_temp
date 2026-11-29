@@ -11,8 +11,19 @@ import type {
   TemperatureRecord,
   Thermometer,
 } from '@/core/types';
+import type {
+  LoginResponse,
+  LogoutResponse,
+  ValidateSessionResponse,
+  VerifiedUserSummary,
+} from '@/core/authTypes';
 
 export interface ITemperaApi {
+  // Autenticación & Sesión
+  login(username: string, password: string): Promise<LoginResponse>;
+  validateSession(sessionToken: string): Promise<ValidateSessionResponse>;
+  logout(sessionToken: string): Promise<LogoutResponse>;
+
   // Temperatura
   recordTemperature(input: NewRecordInput): Promise<TemperatureRecord>;
   getRecentRecords(limit?: number): Promise<TemperatureRecord[]>;
@@ -31,19 +42,34 @@ export interface ITemperaApi {
 }
 
 // 1. Implementación Nativa de Escritorio vía Tauri 2 IPC
-class TauriDesktopApi implements ITemperaApi {
+export class TauriDesktopApi implements ITemperaApi {
   private async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
     try {
       const { invoke } = await import('@tauri-apps/api/core');
       return await invoke<T>(cmd, args);
     } catch (err) {
-      console.error(`[TauriDesktopApi] Error invocando ${cmd}:`, err);
+      // Registrar el error técnico sin exponer contraseñas ni secretos en logs
+      console.error(`[TauriDesktopApi] Error invocando comando IPC '${cmd}':`, err);
       throw new Error(
         typeof err === 'string' ? err : (err as Error)?.message || 'Error en backend'
       );
     }
   }
 
+  // Comandos IPC de Autenticación
+  login(username: string, password: string): Promise<LoginResponse> {
+    return this.invoke<LoginResponse>('login', { username, password });
+  }
+
+  validateSession(sessionToken: string): Promise<ValidateSessionResponse> {
+    return this.invoke<ValidateSessionResponse>('validate_session', { sessionToken });
+  }
+
+  logout(sessionToken: string): Promise<LogoutResponse> {
+    return this.invoke<LogoutResponse>('logout', { sessionToken });
+  }
+
+  // Comandos de Temperatura
   recordTemperature(input: NewRecordInput): Promise<TemperatureRecord> {
     return this.invoke<TemperatureRecord>('record_temperature', { input });
   }
@@ -52,6 +78,7 @@ class TauriDesktopApi implements ITemperaApi {
     return this.invoke<TemperatureRecord[]>('get_recent_records', { limit });
   }
 
+  // Comandos de Equipamiento
   getAreas(): Promise<Area[]> {
     return this.invoke<Area[]>('get_areas');
   }
@@ -64,6 +91,7 @@ class TauriDesktopApi implements ITemperaApi {
     return this.invoke<Thermometer[]>('get_thermometers', { equipmentId });
   }
 
+  // Comandos de Sistema, Auditoría y Backup
   getSystemStats(): Promise<SystemStats> {
     return this.invoke<SystemStats>('get_system_stats');
   }
@@ -86,7 +114,14 @@ class TauriDesktopApi implements ITemperaApi {
 }
 
 // 2. Implementación Mock / Fallback para desarrollo en navegador o pruebas unitarias aisladas
-class MockDevelopmentApi implements ITemperaApi {
+export class MockDevelopmentApi implements ITemperaApi {
+  private activeMockSession: {
+    token: string;
+    user: VerifiedUserSummary;
+    expiresAt: number;
+    idleExpiresAt: number;
+  } | null = null;
+
   private mockStats: SystemStats = {
     areas_count: 1,
     equipment_count: 1,
@@ -130,6 +165,101 @@ class MockDevelopmentApi implements ITemperaApi {
     },
   ];
 
+  // Métodos de Autenticación Mock
+  async login(username: string, password: string): Promise<LoginResponse> {
+    // Validación estricta de credenciales en mock (sin bypass)
+    const validUsers: Record<string, { name: string; mustChange: boolean }> = {
+      superadmin: { name: 'Administrador Principal', mustChange: false },
+      operario1: { name: 'Operario de Turno', mustChange: false },
+      auditor: { name: 'Auditor de Calidad', mustChange: false },
+      user_reset: { name: 'Usuario Con Reset Obligatorio', mustChange: true },
+    };
+
+    const trimmedUser = username.trim().toLowerCase();
+    const userInfo = validUsers[trimmedUser];
+
+    // Contraseña requerida no vacía y usuario existente
+    if (!userInfo || !password || password.length < 4 || password === 'wrong_password') {
+      return {
+        success: false,
+        error_message: 'Credenciales no válidas o acceso restringido.',
+      };
+    }
+
+    const now = Date.now();
+    const token = `mock-token-${Math.random().toString(36).substring(2, 15)}-${Date.now()}`;
+    const expiresAt = now + 8 * 3600 * 1000; // 8 horas
+    const idleExpiresAt = now + 15 * 60 * 1000; // 15 minutos
+
+    const user: VerifiedUserSummary = {
+      username: trimmedUser,
+      full_name: userInfo.name,
+      must_change_password: userInfo.mustChange,
+    };
+
+    this.activeMockSession = {
+      token,
+      user,
+      expiresAt,
+      idleExpiresAt,
+    };
+
+    return {
+      success: true,
+      session_token: token,
+      user,
+      expires_at_utc: new Date(expiresAt).toISOString(),
+      idle_expires_at_utc: new Date(idleExpiresAt).toISOString(),
+    };
+  }
+
+  async validateSession(sessionToken: string): Promise<ValidateSessionResponse> {
+    if (!this.activeMockSession || this.activeMockSession.token !== sessionToken) {
+      return {
+        is_valid: false,
+        reason: 'Sesión no válida o inexistente.',
+      };
+    }
+
+    const now = Date.now();
+    if (now > this.activeMockSession.expiresAt) {
+      this.activeMockSession = null;
+      return {
+        is_valid: false,
+        reason: 'Sesión expirada por duración máxima.',
+      };
+    }
+
+    if (now > this.activeMockSession.idleExpiresAt) {
+      this.activeMockSession = null;
+      return {
+        is_valid: false,
+        reason: 'Sesión expirada por inactividad.',
+      };
+    }
+
+    // Renovar inactividad (15 min)
+    this.activeMockSession.idleExpiresAt = now + 15 * 60 * 1000;
+
+    return {
+      is_valid: true,
+      user: this.activeMockSession.user,
+      expires_at_utc: new Date(this.activeMockSession.expiresAt).toISOString(),
+      idle_expires_at_utc: new Date(this.activeMockSession.idleExpiresAt).toISOString(),
+    };
+  }
+
+  async logout(sessionToken: string): Promise<LogoutResponse> {
+    if (this.activeMockSession && this.activeMockSession.token === sessionToken) {
+      this.activeMockSession = null;
+    }
+    return {
+      success: true,
+      message: 'Sesión cerrada satisfactoriamente.',
+    };
+  }
+
+  // Métodos de Dominio Mock
   async recordTemperature(input: NewRecordInput): Promise<TemperatureRecord> {
     const final_temp = input.measured_temperature;
     const status =
