@@ -2358,4 +2358,261 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&temp_backup_dir);
     }
+
+    // -------------------------------------------------------------------------
+    // PRUEBA 34: Matriz Adversarial Completa de Permisos y Alcances Territoriales (PROMPT 03B.5D-R1)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_34_comprehensive_adversarial_matrix_territorial_and_permissions() {
+        let mut conn = create_test_rbac_db();
+        conn.execute("DROP TRIGGER IF EXISTS trg_legacy_lock_insert_temperature_records", []).unwrap();
+
+        // 1. Configuración Topológica: 2 Sedes, 2 Áreas por sede, Equipos y Termómetros
+        conn.execute("INSERT INTO facilities (id, code, name, is_active) VALUES ('FAC-ALPHA', 'F-A', 'Sede Alpha', 1)", []).unwrap();
+        conn.execute("INSERT INTO facilities (id, code, name, is_active) VALUES ('FAC-BETA', 'F-B', 'Sede Beta', 1)", []).unwrap();
+
+        conn.execute("INSERT INTO areas (id, facility_id, code, name, is_active) VALUES ('AREA-A1', 'FAC-ALPHA', 'AR-A1', 'Area Alpha 1', 1)", []).unwrap();
+        conn.execute("INSERT INTO areas (id, facility_id, code, name, is_active) VALUES ('AREA-A2', 'FAC-ALPHA', 'AR-A2', 'Area Alpha 2', 1)", []).unwrap();
+        conn.execute("INSERT INTO areas (id, facility_id, code, name, is_active) VALUES ('AREA-B1', 'FAC-BETA', 'AR-B1', 'Area Beta 1', 1)", []).unwrap();
+        conn.execute("INSERT INTO areas (id, facility_id, code, name, is_active) VALUES ('AREA-B2', 'FAC-BETA', 'AR-B2', 'Area Beta 2', 1)", []).unwrap();
+
+        conn.execute("INSERT INTO equipment (id, facility_id, area_id, name, code, brand, model, serial_number, equipment_type, is_active) VALUES ('eq-a1', 'FAC-ALPHA', 'AREA-A1', 'Equipo A1', 'EQ-A1', 'BrandA', 'M1', 'SN-A1', 'refrigerator', 1)", []).unwrap();
+        conn.execute("INSERT INTO equipment (id, facility_id, area_id, name, code, brand, model, serial_number, equipment_type, is_active) VALUES ('eq-a2', 'FAC-ALPHA', 'AREA-A2', 'Equipo A2', 'EQ-A2', 'BrandA', 'M2', 'SN-A2', 'refrigerator', 1)", []).unwrap();
+        conn.execute("INSERT INTO equipment (id, facility_id, area_id, name, code, brand, model, serial_number, equipment_type, is_active) VALUES ('eq-b1', 'FAC-BETA', 'AREA-B1', 'Equipo B1', 'EQ-B1', 'BrandB', 'M3', 'SN-B1', 'refrigerator', 1)", []).unwrap();
+        conn.execute("INSERT INTO equipment (id, facility_id, area_id, name, code, brand, model, serial_number, equipment_type, is_active) VALUES ('eq-b2', 'FAC-BETA', 'AREA-B2', 'Equipo B2', 'EQ-B2', 'BrandB', 'M4', 'SN-B2', 'refrigerator', 1)", []).unwrap();
+
+        conn.execute("INSERT INTO equipment_location_history (id, equipment_id, area_id, assigned_from_utc, reason, moved_by_user_id) VALUES ('loc-a1', 'eq-a1', 'AREA-A1', '2026-01-01T00:00:00Z', 'Init', 'usr-admin-001')", []).unwrap();
+        conn.execute("INSERT INTO equipment_location_history (id, equipment_id, area_id, assigned_from_utc, reason, moved_by_user_id) VALUES ('loc-a2', 'eq-a2', 'AREA-A2', '2026-01-01T00:00:00Z', 'Init', 'usr-admin-001')", []).unwrap();
+        conn.execute("INSERT INTO equipment_location_history (id, equipment_id, area_id, assigned_from_utc, reason, moved_by_user_id) VALUES ('loc-b1', 'eq-b1', 'AREA-B1', '2026-01-01T00:00:00Z', 'Init', 'usr-admin-001')", []).unwrap();
+        conn.execute("INSERT INTO equipment_location_history (id, equipment_id, area_id, assigned_from_utc, reason, moved_by_user_id) VALUES ('loc-b2', 'eq-b2', 'AREA-B2', '2026-01-01T00:00:00Z', 'Init', 'usr-admin-001')", []).unwrap();
+
+        conn.execute("INSERT INTO measurement_points (id, equipment_id, code, name, position_type, is_active) VALUES ('th-a1', 'eq-a1', 'TH-A1', 'Sonda A1', 'top_shelf', 1)", []).unwrap();
+        conn.execute("INSERT INTO measurement_points (id, equipment_id, code, name, position_type, is_active) VALUES ('th-a2', 'eq-a2', 'TH-A2', 'Sonda A2', 'top_shelf', 1)", []).unwrap();
+        conn.execute("INSERT INTO measurement_points (id, equipment_id, code, name, position_type, is_active) VALUES ('th-b1', 'eq-b1', 'TH-B1', 'Sonda B1', 'top_shelf', 1)", []).unwrap();
+        conn.execute("INSERT INTO measurement_points (id, equipment_id, code, name, position_type, is_active) VALUES ('th-b2', 'eq-b2', 'TH-B2', 'Sonda B2', 'top_shelf', 1)", []).unwrap();
+
+        // 2. Creación de los 5 Arquetipos de Usuario
+        let valid_hash = hash_password("ClaveSegura123!").unwrap();
+        conn.execute(
+            "INSERT INTO users (id, username, full_name, email, password_hash, role, is_active) VALUES
+             ('usr-admin-fac-a', 'admin_fac_a', 'Admin Sede A', 'admin_a@tempera.local', ?1, 'ADMINISTRATOR', 1),
+             ('usr-op-area-a1', 'op_area_a1', 'Operador Area A1', 'op_a1@tempera.local', ?1, 'OPERATOR_IN_CHARGE', 1),
+             ('usr-no-perms', 'no_perms_user', 'Usuario Sin Alcance', 'noperms@tempera.local', ?1, 'OPERATOR_IN_CHARGE', 1),
+             ('usr-auditor-fac-a', 'aud_fac_a', 'Auditor Sede A', 'aud_a@tempera.local', ?1, 'AUDITOR', 1)",
+            rusqlite::params![valid_hash],
+        ).unwrap();
+
+        // Asignación de alcances
+        assign_scope(&mut conn, "usr-admin-001", "usr-admin-fac-a", ScopeType::Facility, Some("FAC-ALPHA"), None, None, None, "Admin Sede Alpha").unwrap();
+        assign_scope(&mut conn, "usr-admin-001", "usr-op-area-a1", ScopeType::Area, Some("FAC-ALPHA"), Some("AREA-A1"), None, None, "Op Area A1").unwrap();
+        assign_scope(&mut conn, "usr-admin-001", "usr-auditor-fac-a", ScopeType::Facility, Some("FAC-ALPHA"), None, None, None, "Auditor Sede Alpha").unwrap();
+        // usr-no-perms se deja intencionalmente sin ningún alcance territorial activo
+
+        // Generación de sesiones autenticadas
+        let token_super = login_user(&mut conn, "usr-admin-001", "superadmin1", "SUPERADMIN");
+        let token_admin_fac_a = login_user(&mut conn, "usr-admin-fac-a", "admin_fac_a", "ADMINISTRATOR");
+        let token_op_area_a1 = login_user(&mut conn, "usr-op-area-a1", "op_area_a1", "OPERATOR_IN_CHARGE");
+        let token_no_perms = login_user(&mut conn, "usr-no-perms", "no_perms_user", "OPERATOR_IN_CHARGE");
+        let token_auditor_fac_a = login_user(&mut conn, "usr-auditor-fac-a", "aud_fac_a", "AUDITOR");
+
+        // Captura de métricas iniciales de BD para verificación transaccional
+        let users_count_before: i64 = conn.query_row("SELECT COUNT(1) FROM users", [], |r| r.get(0)).unwrap();
+        let scopes_count_before: i64 = conn.query_row("SELECT COUNT(1) FROM user_authorization_scopes WHERE is_active = 1", [], |r| r.get(0)).unwrap();
+        let records_count_before: i64 = conn.query_row("SELECT COUNT(1) FROM temperature_records", [], |r| r.get(0)).unwrap();
+
+        // ---------------------------------------------------------------------
+        // VECTOR 1: Usuario de Sede A no puede leer recursos de Sede B
+        // ---------------------------------------------------------------------
+        let res_v1_area = authorize_action(&mut conn, &token_admin_fac_a, "areas:read", Some(&TargetResource::Area("AREA-B1".to_string())));
+        assert!(res_v1_area.is_err(), "V1: Usuario Sede A no debe poder leer áreas de Sede B");
+
+        let res_v1_eq = authorize_action(&mut conn, &token_admin_fac_a, "equipment:read", Some(&TargetResource::Equipment("eq-b1".to_string())));
+        assert!(res_v1_eq.is_err(), "V1: Usuario Sede A no debe poder leer equipos de Sede B");
+
+        let res_v1_th = authorize_action(&mut conn, &token_admin_fac_a, "measurements:read", Some(&TargetResource::MeasurementPoint("th-b1".to_string())));
+        assert!(res_v1_th.is_err(), "V1: Usuario Sede A no debe poder leer termómetros de Sede B");
+
+        // Verificación positiva simétrica en Sede A
+        assert!(authorize_action(&mut conn, &token_admin_fac_a, "areas:read", Some(&TargetResource::Area("AREA-A1".to_string()))).is_ok());
+        assert!(authorize_action(&mut conn, &token_admin_fac_a, "equipment:read", Some(&TargetResource::Equipment("eq-a1".to_string()))).is_ok());
+
+        // ---------------------------------------------------------------------
+        // VECTOR 2: Usuario de Sede A no puede registrar mediciones en Sede B
+        // ---------------------------------------------------------------------
+        let res_v2_op = authorize_action(&mut conn, &token_op_area_a1, "measurements:create", Some(&TargetResource::MeasurementPoint("th-b1".to_string())));
+        assert!(res_v2_op.is_err(), "V2: Operador Sede A no debe poder registrar en termómetro de Sede B");
+
+        let res_v2_admin = authorize_action(&mut conn, &token_admin_fac_a, "measurements:create", Some(&TargetResource::MeasurementPoint("th-b1".to_string())));
+        assert!(res_v2_admin.is_err(), "V2: Admin Sede A no debe poder registrar en termómetro de Sede B");
+
+        // ---------------------------------------------------------------------
+        // VECTOR 3: Operador de Área A1 no puede operar en Área A2 de la misma sede
+        // ---------------------------------------------------------------------
+        let res_v3_create = authorize_action(&mut conn, &token_op_area_a1, "measurements:create", Some(&TargetResource::MeasurementPoint("th-a2".to_string())));
+        assert!(res_v3_create.is_err(), "V3: Operador de Area A1 no debe operar en termómetro de Area A2");
+
+        let res_v3_read = authorize_action(&mut conn, &token_op_area_a1, "areas:read", Some(&TargetResource::Area("AREA-A2".to_string())));
+        assert!(res_v3_read.is_err(), "V3: Operador de Area A1 no debe leer Area A2");
+
+        // ---------------------------------------------------------------------
+        // VECTOR 4: Consulta de incidentes filtra estrictamente por alcance territorial
+        // ---------------------------------------------------------------------
+        conn.execute(
+            "INSERT INTO incidents (id, measurement_point_id, incident_type, severity, description, reported_by_user_id, status, reported_at_utc) VALUES
+             ('inc-a1', 'th-a1', 'THERMAL_DEVIATION_WARNING', 'MEDIUM', 'Incidencia en Sede A', 'usr-op-area-a1', 'OPEN', '2026-06-01T10:00:00Z'),
+             ('inc-b1', 'th-b1', 'THERMAL_DEVIATION_CRITICAL', 'CRITICAL', 'Incidencia en Sede B', 'usr-admin-001', 'OPEN', '2026-06-01T11:00:00Z')",
+            [],
+        ).unwrap();
+
+        // Consulta simulada para usr-admin-fac-a (Sede Alpha)
+        let inc_count_fac_a: i64 = conn.query_row(
+            "SELECT COUNT(1) FROM incidents i
+             JOIN measurement_points mp ON i.measurement_point_id = mp.id
+             JOIN equipment e ON mp.equipment_id = e.id
+             WHERE EXISTS (
+                 SELECT 1 FROM user_authorization_scopes s
+                 WHERE s.user_id = 'usr-admin-fac-a' AND s.is_active = 1
+                   AND (s.scope_type = 'GLOBAL' OR (s.scope_type = 'FACILITY' AND s.facility_id = e.facility_id))
+             )",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(inc_count_fac_a, 1, "V4: Admin Sede A solo debe ver incidentes de su sede");
+
+        // Consulta simulada para usr-no-perms
+        let inc_count_no_perms: i64 = conn.query_row(
+            "SELECT COUNT(1) FROM incidents i
+             JOIN measurement_points mp ON i.measurement_point_id = mp.id
+             JOIN equipment e ON mp.equipment_id = e.id
+             WHERE EXISTS (
+                 SELECT 1 FROM user_authorization_scopes s
+                 WHERE s.user_id = 'usr-no-perms' AND s.is_active = 1
+                   AND (s.scope_type = 'GLOBAL' OR (s.scope_type = 'FACILITY' AND s.facility_id = e.facility_id))
+             )",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(inc_count_no_perms, 0, "V4: Usuario sin alcance debe ver 0 incidentes");
+
+        // Verificación de token_no_perms: denegación sobre cualquier recurso
+        assert!(authorize_action(&mut conn, &token_no_perms, "measurements:read", Some(&TargetResource::MeasurementPoint("th-a1".to_string()))).is_err());
+
+        // ---------------------------------------------------------------------
+        // VECTOR 5: Consulta de auditoría filtra estrictamente por alcance territorial
+        // ---------------------------------------------------------------------
+        conn.execute(
+            "INSERT INTO audit_logs (id, user_id, action, entity_type, entity_id, details, created_at) VALUES
+             ('aud-test-a1', 'usr-op-area-a1', 'RECORD_TEMPERATURE', 'area', 'AREA-A1', 'Auditoría Sede A', '2026-06-01T12:00:00Z'),
+             ('aud-test-b1', 'usr-admin-001', 'RECORD_TEMPERATURE', 'area', 'AREA-B1', 'Auditoría Sede B', '2026-06-01T13:00:00Z')",
+            [],
+        ).unwrap();
+
+        let aud_count_fac_a: i64 = conn.query_row(
+            "SELECT COUNT(1) FROM audit_logs al
+             WHERE al.entity_type = 'area' AND EXISTS (
+                 SELECT 1 FROM areas a
+                 JOIN user_authorization_scopes s ON s.user_id = 'usr-auditor-fac-a' AND s.is_active = 1
+                 WHERE a.id = al.entity_id
+                   AND (s.scope_type = 'GLOBAL' OR (s.scope_type = 'FACILITY' AND s.facility_id = a.facility_id))
+             )",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(aud_count_fac_a, 1, "V5: Auditor Sede A solo debe ver auditoría de Sede A");
+
+        // ---------------------------------------------------------------------
+        // VECTOR 6: Usuario no autorizado (operario, auditor, sin permisos) no puede disparar el respaldo
+        // ---------------------------------------------------------------------
+        assert!(authorize_action(&mut conn, &token_op_area_a1, "backups:create", None).is_err(), "V6: Operador no debe poder respaldar (denegación de permiso)");
+        assert!(authorize_action(&mut conn, &token_auditor_fac_a, "backups:create", None).is_err(), "V6: Auditor no debe poder respaldar (denegación de permiso)");
+        assert!(authorize_action(&mut conn, &token_no_perms, "backups:create", None).is_err(), "V6: Usuario sin permisos no debe poder respaldar");
+
+        // ---------------------------------------------------------------------
+        // VECTOR 7: Usuario no puede asignar roles superiores o iguales
+        // ---------------------------------------------------------------------
+        let res_v7_super = assign_role(&mut conn, "usr-admin-fac-a", "usr-no-perms", Role::Superadmin, "Escalamiento prohibido");
+        assert!(res_v7_super.is_err(), "V7: Admin no debe poder asignar Superadmin");
+
+        let res_v7_equal = assign_role(&mut conn, "usr-admin-fac-a", "usr-no-perms", Role::Administrator, "Asignar rol igual");
+        assert!(res_v7_equal.is_err(), "V7: Admin no debe poder asignar rol igual (Administrator)");
+
+        let res_v7_op = assign_role(&mut conn, "usr-op-area-a1", "usr-no-perms", Role::OperatorInCharge, "Operador intentando asignar rol");
+        assert!(res_v7_op.is_err(), "V7: Operador no tiene permisos para asignar roles");
+
+        // ---------------------------------------------------------------------
+        // VECTOR 8: Usuario no puede asignar alcances que excedan su jurisdicción
+        // ---------------------------------------------------------------------
+        let res_v8_global = assign_scope(&mut conn, "usr-admin-fac-a", "usr-no-perms", ScopeType::Global, None, None, None, None, "Alcance global ilegal");
+        assert!(res_v8_global.is_err(), "V8: Admin de sede no puede otorgar alcance global");
+
+        let res_v8_other_fac = assign_scope(&mut conn, "usr-admin-fac-a", "usr-no-perms", ScopeType::Facility, Some("FAC-BETA"), None, None, None, "Sede ajena ilegal");
+        assert!(res_v8_other_fac.is_err(), "V8: Admin de Sede A no puede asignar alcance sobre Sede B");
+
+        let res_v8_other_area = assign_scope(&mut conn, "usr-admin-fac-a", "usr-no-perms", ScopeType::Area, Some("FAC-BETA"), Some("AREA-B1"), None, None, "Area de sede ajena");
+        assert!(res_v8_other_area.is_err(), "V8: Admin de Sede A no puede asignar alcance sobre área de Sede B");
+
+        // ---------------------------------------------------------------------
+        // VECTOR 9: Usuario no puede revocar a un superior o igual
+        // ---------------------------------------------------------------------
+        let res_v9_sup = revoke_user_role(&mut conn, "usr-admin-fac-a", "usr-admin-001", "Revocación a superadmin");
+        assert!(res_v9_sup.is_err(), "V9: No se puede revocar a un usuario superior");
+
+        let res_v9_op = revoke_user_role(&mut conn, "usr-op-area-a1", "usr-admin-fac-a", "Operador revocando admin");
+        assert!(res_v9_op.is_err(), "V9: Operador no puede revocar administradores");
+
+        // ---------------------------------------------------------------------
+        // VECTOR 10: Usuario no administrativo no puede modificar permisos de roles
+        // ---------------------------------------------------------------------
+        let res_v10_op = update_role_permissions(
+            &mut conn,
+            "usr-op-area-a1",
+            "OPERATOR_IN_CHARGE",
+            &["measurements:create".to_string(), "backups:create".to_string()],
+            "Intento de escalar permisos",
+        );
+        assert!(res_v10_op.is_err(), "V10: Operador no puede modificar permisos de roles");
+
+        let res_v10_aud = update_role_permissions(
+            &mut conn,
+            "usr-auditor-fac-a",
+            "AUDITOR",
+            &["audit:read".to_string(), "roles:assign".to_string()],
+            "Intento de auditor de otorgarse asignación de roles",
+        );
+        assert!(res_v10_aud.is_err(), "V10: Auditor no puede modificar permisos de roles");
+
+        // ---------------------------------------------------------------------
+        // VECTOR 11: Manipulación adversaria de client IDs (area_id, equipment_id)
+        // ---------------------------------------------------------------------
+        let res_v11_area = authorize_action(&mut conn, &token_op_area_a1, "equipment:read", Some(&TargetResource::Area("AREA-B1".to_string())));
+        assert!(res_v11_area.is_err(), "V11: Operador enviando area_id ajena debe ser denegado");
+
+        let res_v11_eq = authorize_action(&mut conn, &token_op_area_a1, "equipment:read", Some(&TargetResource::Equipment("eq-b1".to_string())));
+        assert!(res_v11_eq.is_err(), "V11: Operador enviando equipment_id ajeno debe ser denegado");
+
+        // ---------------------------------------------------------------------
+        // VECTOR 12: Comandos que requieren alcance global fallan si el alcance es territorial
+        // ---------------------------------------------------------------------
+        let auth_ctx_op = authorize_action(&mut conn, &token_op_area_a1, "measurements:read", None).unwrap();
+        assert!(!auth_ctx_op.is_global(), "V12: Operador territorial no tiene alcance global");
+
+        let auth_ctx_admin = authorize_action(&mut conn, &token_admin_fac_a, "areas:read", None).unwrap();
+        assert!(!auth_ctx_admin.is_global(), "V12: Admin de sede no tiene alcance global");
+
+        let auth_ctx_super = authorize_action(&mut conn, &token_super, "backups:create", None).unwrap();
+        assert!(auth_ctx_super.is_global(), "V12: Superadmin sí posee alcance global");
+
+        // ---------------------------------------------------------------------
+        // Verificación de Integridad Transaccional: 0 Modificaciones no autorizadas en BD
+        // ---------------------------------------------------------------------
+        let users_count_after: i64 = conn.query_row("SELECT COUNT(1) FROM users", [], |r| r.get(0)).unwrap();
+        assert_eq!(users_count_before, users_count_after, "Ningún usuario debe haber sido modificado por intentos adversarios");
+
+        let scopes_count_after: i64 = conn.query_row("SELECT COUNT(1) FROM user_authorization_scopes WHERE is_active = 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(scopes_count_before, scopes_count_after, "Ningún alcance debe haber sido añadido por intentos adversarios");
+
+        let records_count_after: i64 = conn.query_row("SELECT COUNT(1) FROM temperature_records", [], |r| r.get(0)).unwrap();
+        assert_eq!(records_count_before, records_count_after, "Ningún registro de temperatura no autorizado debe haber sido insertado");
+    }
 }
+

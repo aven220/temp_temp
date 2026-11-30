@@ -40,6 +40,10 @@ pub fn get_roles(
     db: State<DbState>,
     session_token: String,
 ) -> Result<Vec<RoleSummary>, String> {
+    if session_token.trim().is_empty() {
+        return Err("Acceso denegado: Se requiere sesión autenticada.".to_string());
+    }
+
     db.with_write_conn(|conn| {
         rbac::authorize_action(conn, &session_token, "roles:read", None)?;
 
@@ -66,6 +70,10 @@ pub fn get_permissions_catalog(
     db: State<DbState>,
     session_token: String,
 ) -> Result<Vec<PermissionSummary>, String> {
+    if session_token.trim().is_empty() {
+        return Err("Acceso denegado: Se requiere sesión autenticada.".to_string());
+    }
+
     db.with_write_conn(|conn| {
         rbac::authorize_action(conn, &session_token, "permissions:read", None)?;
 
@@ -92,6 +100,10 @@ pub fn get_user_authorization(
     user_id: String,
     session_token: String,
 ) -> Result<UserAuthorizationSummary, String> {
+    if session_token.trim().is_empty() {
+        return Err("Acceso denegado: Se requiere sesión autenticada.".to_string());
+    }
+
     db.with_write_conn(|conn| {
         let auth_ctx = rbac::authenticate_session(conn, &session_token)?;
         if auth_ctx.user_id != user_id {
@@ -113,6 +125,10 @@ pub fn assign_user_role(
     reason: String,
     session_token: String,
 ) -> Result<(), String> {
+    if session_token.trim().is_empty() {
+        return Err("Acceso denegado: Se requiere sesión autenticada.".to_string());
+    }
+
     let parsed_role = Role::parse(&new_role)
         .ok_or_else(|| format!("Rol '{}' no válido o desconocido", new_role))?;
 
@@ -137,6 +153,10 @@ pub fn assign_user_scope(
     reason: String,
     session_token: String,
 ) -> Result<String, String> {
+    if session_token.trim().is_empty() {
+        return Err("Acceso denegado: Se requiere sesión autenticada.".to_string());
+    }
+
     let parsed_scope = ScopeType::parse(&scope_type)
         .ok_or_else(|| format!("Tipo de alcance '{}' no válido", scope_type))?;
 
@@ -166,6 +186,10 @@ pub fn revoke_user_scope(
     reason: String,
     session_token: String,
 ) -> Result<(), String> {
+    if session_token.trim().is_empty() {
+        return Err("Acceso denegado: Se requiere sesión autenticada.".to_string());
+    }
+
     db.with_write_conn(|conn| {
         let auth_ctx = rbac::authorize_action(conn, &session_token, "roles:assign", None)?;
         rbac::revoke_scope(conn, &auth_ctx.user_id, &scope_id, &reason)
@@ -183,6 +207,10 @@ pub fn get_authorization_history(
     user_id: String,
     session_token: String,
 ) -> Result<Vec<UserAuthHistoryRecord>, String> {
+    if session_token.trim().is_empty() {
+        return Err("Acceso denegado: Se requiere sesión autenticada.".to_string());
+    }
+
     db.with_write_conn(|conn| {
         let auth_ctx = rbac::authenticate_session(conn, &session_token)?;
         if auth_ctx.user_id != user_id {
@@ -227,6 +255,10 @@ pub fn revoke_user_role(
     reason: String,
     session_token: String,
 ) -> Result<(), String> {
+    if session_token.trim().is_empty() {
+        return Err("Acceso denegado: Se requiere sesión autenticada.".to_string());
+    }
+
     db.with_write_conn(|conn| {
         let auth_ctx = rbac::authorize_action(conn, &session_token, "roles:assign", None)?;
         rbac::revoke_user_role(conn, &auth_ctx.user_id, &target_user_id, &reason)
@@ -245,6 +277,10 @@ pub fn update_role_permissions(
     reason: String,
     session_token: String,
 ) -> Result<(), String> {
+    if session_token.trim().is_empty() {
+        return Err("Acceso denegado: Se requiere sesión autenticada.".to_string());
+    }
+
     db.with_write_conn(|conn| {
         let auth_ctx = rbac::authorize_action(conn, &session_token, "permissions:assign", None)?;
         rbac::update_role_permissions(conn, &auth_ctx.user_id, &role_name, &permissions, &reason)

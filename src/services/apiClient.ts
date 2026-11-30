@@ -18,6 +18,95 @@ import type {
   VerifiedUserSummary,
 } from '@/core/authTypes';
 
+// Tipos de error clasificados para el cliente API
+export enum ApiErrorKind {
+  Authentication = 'AUTHENTICATION',
+  Authorization = 'AUTHORIZATION',
+  Validation = 'VALIDATION',
+  NotFound = 'NOT_FOUND',
+  System = 'SYSTEM',
+}
+
+export class ApiError extends Error {
+  readonly kind: ApiErrorKind;
+  readonly originalError?: unknown;
+
+  constructor(message: string, kind: ApiErrorKind, originalError?: unknown) {
+    super(message);
+    this.name = 'ApiError';
+    this.kind = kind;
+    this.originalError = originalError;
+    Object.setPrototypeOf(this, ApiError.prototype);
+  }
+}
+
+export function classifyError(errorMsg: string, originalErr?: unknown): ApiError {
+  const lower = errorMsg.toLowerCase();
+
+  // 1. Authorization: Verificación de permisos, jurisdicción, alcance territorial y jerarquía
+  if (
+    lower.includes('permiso requerido') ||
+    lower.includes('jurisdicción') ||
+    lower.includes('jurisdiccion') ||
+    lower.includes('alcance territorial') ||
+    lower.includes('no tiene permisos') ||
+    lower.includes('permisos suficientes') ||
+    lower.includes('no puede revocar') ||
+    lower.includes('rol con alcance global') ||
+    lower.includes('no está autorizado') ||
+    lower.includes('no autorizado') ||
+    lower.includes('fuera de su alcance')
+  ) {
+    return new ApiError(errorMsg, ApiErrorKind.Authorization, originalErr);
+  }
+
+  // 2. Authentication: Sesión ausente, expirada, revocada, inválida o cuenta restringida
+  if (
+    lower.includes('se requiere sesión autenticada') ||
+    lower.includes('se requiere sesion autenticada') ||
+    lower.includes('sesión inexistente') ||
+    lower.includes('sesion inexistente') ||
+    lower.includes('token no reconocido') ||
+    lower.includes('sesión expirada') ||
+    lower.includes('sesion expirada') ||
+    lower.includes('sesión revocada') ||
+    lower.includes('sesion revocada') ||
+    lower.includes('cuenta inactiva') ||
+    lower.includes('cuarentena') ||
+    lower.includes('credenciales no válidas') ||
+    lower.includes('credenciales no validas') ||
+    lower.includes('requiere cambio obligatorio de contraseña') ||
+    lower.includes('requiere cambio obligatorio de contrasena')
+  ) {
+    return new ApiError(errorMsg, ApiErrorKind.Authentication, originalErr);
+  }
+
+  // Fallback si contiene "acceso denegado" pero no coincidió con auth previa
+  if (lower.includes('acceso denegado')) {
+    return new ApiError(errorMsg, ApiErrorKind.Authorization, originalErr);
+  }
+
+  // 3. NotFound
+  if (lower.includes('no encontrado') || lower.includes('no existe') || lower.includes('not found')) {
+    return new ApiError(errorMsg, ApiErrorKind.NotFound, originalErr);
+  }
+
+  // 4. Validation
+  if (
+    lower.includes('inválido') ||
+    lower.includes('invalido') ||
+    lower.includes('validación') ||
+    lower.includes('validacion') ||
+    lower.includes('requerido') ||
+    lower.includes('rango')
+  ) {
+    return new ApiError(errorMsg, ApiErrorKind.Validation, originalErr);
+  }
+
+  // 5. System
+  return new ApiError(errorMsg, ApiErrorKind.System, originalErr);
+}
+
 // Abstracción de provisión de token e invalidación de sesión
 export type TokenProvider = () => string | null;
 export type SessionInvalidHandler = (reason?: string) => void;
@@ -37,34 +126,34 @@ export const getTokenProvider = (): TokenProvider | null => globalTokenProvider;
 export const getSessionInvalidHandler = (): SessionInvalidHandler | null => globalSessionInvalidHandler;
 
 export interface ITemperaApi {
-  // Autenticación & Sesión
+  // Autenticación & Sesión (validateSession y logout requieren token explícito del ciclo de vida)
   login(username: string, password: string): Promise<LoginResponse>;
   validateSession(sessionToken: string): Promise<ValidateSessionResponse>;
   logout(sessionToken: string): Promise<LogoutResponse>;
 
-  // Temperatura
-  recordTemperature(input: NewRecordInput, sessionToken?: string): Promise<TemperatureRecord>;
-  getRecentRecords(limit?: number, sessionToken?: string): Promise<TemperatureRecord[]>;
+  // Temperatura (protegidos obligatoriamente vía globalTokenProvider)
+  recordTemperature(input: NewRecordInput): Promise<TemperatureRecord>;
+  getRecentRecords(limit?: number): Promise<TemperatureRecord[]>;
 
-  // Equipamiento
-  getAreas(sessionToken?: string): Promise<Area[]>;
-  getEquipmentByArea(areaId?: string, sessionToken?: string): Promise<Equipment[]>;
-  getThermometers(equipmentId?: string, sessionToken?: string): Promise<Thermometer[]>;
+  // Equipamiento (protegidos obligatoriamente vía globalTokenProvider)
+  getAreas(): Promise<Area[]>;
+  getEquipmentByArea(areaId?: string): Promise<Equipment[]>;
+  getThermometers(equipmentId?: string): Promise<Thermometer[]>;
 
-  // Sistema, Auditoría & Backup
-  getSystemStats(sessionToken?: string): Promise<SystemStats>;
-  getRecentIncidents(limit?: number, sessionToken?: string): Promise<Incident[]>;
-  getRecentAudits(limit?: number, sessionToken?: string): Promise<AuditLog[]>;
-  triggerBackup(sessionToken?: string): Promise<string>;
-  checkBackupIntegrity(filePath: string, sessionToken?: string): Promise<boolean>;
+  // Sistema, Auditoría & Backup (protegidos obligatoriamente vía globalTokenProvider)
+  getSystemStats(): Promise<SystemStats>;
+  getRecentIncidents(limit?: number): Promise<Incident[]>;
+  getRecentAudits(limit?: number): Promise<AuditLog[]>;
+  triggerBackup(): Promise<string>;
+  checkBackupIntegrity(filePath: string): Promise<boolean>;
 }
 
 // 1. Implementación Nativa de Escritorio vía Tauri 2 IPC
 export class TauriDesktopApi implements ITemperaApi {
-  private resolveToken(explicitToken?: string): string {
-    const token = explicitToken || globalTokenProvider?.();
+  private resolveToken(): string {
+    const token = globalTokenProvider?.();
     if (!token || !token.trim()) {
-      throw new Error('Acceso denegado: Se requiere sesión autenticada.');
+      throw new ApiError('Acceso denegado: Se requiere sesión autenticada.', ApiErrorKind.Authentication);
     }
     return token;
   }
@@ -75,21 +164,20 @@ export class TauriDesktopApi implements ITemperaApi {
       return await invoke<T>(cmd, args);
     } catch (err) {
       const errorMsg = typeof err === 'string' ? err : (err as Error)?.message || 'Error en backend';
-      // Comprobar si el error indica sesión no válida / expirada / revocada para notificar a AuthContext
-      if (
-        errorMsg.includes('Se requiere sesión autenticada') ||
-        errorMsg.includes('Sesión inexistente o token no reconocido') ||
-        errorMsg.includes('Sesión expirada') ||
-        errorMsg.includes('Sesión revocada') ||
-        errorMsg.includes('Cuenta inactiva o en cuarentena')
-      ) {
+      const apiError = classifyError(errorMsg, err);
+
+      // ÚNICAMENTE los errores de autenticación (sesión no válida / expirada / revocada)
+      // deben activar el handler de invalidación de sesión.
+      // Las denegaciones de autorización o alcance territorial NUNCA deben cerrar la sesión.
+      if (apiError.kind === ApiErrorKind.Authentication) {
         if (globalSessionInvalidHandler) {
-          globalSessionInvalidHandler(errorMsg);
+          globalSessionInvalidHandler(apiError.message);
         }
       }
+
       // Registrar el error técnico sin exponer contraseñas ni secretos en logs
       console.error(`[TauriDesktopApi] Error invocando comando IPC '${cmd}':`, err);
-      throw new Error(errorMsg);
+      throw apiError;
     }
   }
 
@@ -107,55 +195,55 @@ export class TauriDesktopApi implements ITemperaApi {
   }
 
   // Comandos de Temperatura
-  recordTemperature(input: NewRecordInput, sessionToken?: string): Promise<TemperatureRecord> {
-    const token = this.resolveToken(sessionToken);
+  recordTemperature(input: NewRecordInput): Promise<TemperatureRecord> {
+    const token = this.resolveToken();
     return this.invoke<TemperatureRecord>('record_temperature', { input, sessionToken: token });
   }
 
-  getRecentRecords(limit: number = 50, sessionToken?: string): Promise<TemperatureRecord[]> {
-    const token = this.resolveToken(sessionToken);
+  getRecentRecords(limit: number = 50): Promise<TemperatureRecord[]> {
+    const token = this.resolveToken();
     return this.invoke<TemperatureRecord[]>('get_recent_records', { limit, sessionToken: token });
   }
 
   // Comandos de Equipamiento
-  getAreas(sessionToken?: string): Promise<Area[]> {
-    const token = this.resolveToken(sessionToken);
+  getAreas(): Promise<Area[]> {
+    const token = this.resolveToken();
     return this.invoke<Area[]>('get_areas', { sessionToken: token });
   }
 
-  getEquipmentByArea(areaId?: string, sessionToken?: string): Promise<Equipment[]> {
-    const token = this.resolveToken(sessionToken);
+  getEquipmentByArea(areaId?: string): Promise<Equipment[]> {
+    const token = this.resolveToken();
     return this.invoke<Equipment[]>('get_equipment_by_area', { areaId, sessionToken: token });
   }
 
-  getThermometers(equipmentId?: string, sessionToken?: string): Promise<Thermometer[]> {
-    const token = this.resolveToken(sessionToken);
+  getThermometers(equipmentId?: string): Promise<Thermometer[]> {
+    const token = this.resolveToken();
     return this.invoke<Thermometer[]>('get_thermometers', { equipmentId, sessionToken: token });
   }
 
   // Comandos de Sistema, Auditoría y Backup
-  getSystemStats(sessionToken?: string): Promise<SystemStats> {
-    const token = this.resolveToken(sessionToken);
+  getSystemStats(): Promise<SystemStats> {
+    const token = this.resolveToken();
     return this.invoke<SystemStats>('get_system_stats', { sessionToken: token });
   }
 
-  getRecentIncidents(limit: number = 20, sessionToken?: string): Promise<Incident[]> {
-    const token = this.resolveToken(sessionToken);
+  getRecentIncidents(limit: number = 20): Promise<Incident[]> {
+    const token = this.resolveToken();
     return this.invoke<Incident[]>('get_recent_incidents', { limit, sessionToken: token });
   }
 
-  getRecentAudits(limit: number = 50, sessionToken?: string): Promise<AuditLog[]> {
-    const token = this.resolveToken(sessionToken);
+  getRecentAudits(limit: number = 50): Promise<AuditLog[]> {
+    const token = this.resolveToken();
     return this.invoke<AuditLog[]>('get_recent_audits', { limit, sessionToken: token });
   }
 
-  triggerBackup(sessionToken?: string): Promise<string> {
-    const token = this.resolveToken(sessionToken);
+  triggerBackup(): Promise<string> {
+    const token = this.resolveToken();
     return this.invoke<string>('trigger_backup', { sessionToken: token });
   }
 
-  checkBackupIntegrity(filePath: string, sessionToken?: string): Promise<boolean> {
-    const token = this.resolveToken(sessionToken);
+  checkBackupIntegrity(filePath: string): Promise<boolean> {
+    const token = this.resolveToken();
     return this.invoke<boolean>('check_backup_integrity', { filePath, sessionToken: token });
   }
 }
@@ -169,16 +257,16 @@ export class MockDevelopmentApi implements ITemperaApi {
     idleExpiresAt: number;
   } | null = null;
 
-  private resolveToken(explicitToken?: string): string {
-    const token = explicitToken || globalTokenProvider?.() || this.activeMockSession?.token;
+  private resolveToken(): string {
+    const token = globalTokenProvider?.() || this.activeMockSession?.token;
     if (!token || !token.trim()) {
-      throw new Error('Acceso denegado: Se requiere sesión autenticada.');
+      throw new ApiError('Acceso denegado: Se requiere sesión autenticada.', ApiErrorKind.Authentication);
     }
     if (this.activeMockSession && this.activeMockSession.token !== token) {
       if (globalSessionInvalidHandler) {
         globalSessionInvalidHandler('Sesión no válida o inexistente.');
       }
-      throw new Error('Acceso denegado: Sesión inexistente o token no reconocido.');
+      throw new ApiError('Acceso denegado: Sesión inexistente o token no reconocido.', ApiErrorKind.Authentication);
     }
     return token;
   }
@@ -321,8 +409,8 @@ export class MockDevelopmentApi implements ITemperaApi {
   }
 
   // Métodos de Dominio Mock protegidos con sesión obligatoria
-  async recordTemperature(input: NewRecordInput, sessionToken?: string): Promise<TemperatureRecord> {
-    this.resolveToken(sessionToken);
+  async recordTemperature(input: NewRecordInput): Promise<TemperatureRecord> {
+    this.resolveToken();
     const activeUser = this.activeMockSession?.user.username || 'usr-admin-001';
     const activeFullName = this.activeMockSession?.user.full_name || 'Administrador Principal';
     const final_temp = input.measured_temperature;
@@ -352,13 +440,13 @@ export class MockDevelopmentApi implements ITemperaApi {
     return rec;
   }
 
-  async getRecentRecords(limit: number = 50, sessionToken?: string): Promise<TemperatureRecord[]> {
-    this.resolveToken(sessionToken);
+  async getRecentRecords(limit: number = 50): Promise<TemperatureRecord[]> {
+    this.resolveToken();
     return [...this.mockRecords].slice(0, limit);
   }
 
-  async getAreas(sessionToken?: string): Promise<Area[]> {
-    this.resolveToken(sessionToken);
+  async getAreas(): Promise<Area[]> {
+    this.resolveToken();
     return [
       {
         id: 'area-farmacia-01',
@@ -371,8 +459,8 @@ export class MockDevelopmentApi implements ITemperaApi {
     ];
   }
 
-  async getEquipmentByArea(areaId?: string, sessionToken?: string): Promise<Equipment[]> {
-    this.resolveToken(sessionToken);
+  async getEquipmentByArea(areaId?: string): Promise<Equipment[]> {
+    this.resolveToken();
     return [
       {
         id: 'eq-refri-bio-01',
@@ -389,8 +477,8 @@ export class MockDevelopmentApi implements ITemperaApi {
     ];
   }
 
-  async getThermometers(equipmentId?: string, sessionToken?: string): Promise<Thermometer[]> {
-    this.resolveToken(sessionToken);
+  async getThermometers(equipmentId?: string): Promise<Thermometer[]> {
+    this.resolveToken();
     return [
       {
         id: 'th-sensor-sup-01',
@@ -411,18 +499,18 @@ export class MockDevelopmentApi implements ITemperaApi {
     ];
   }
 
-  async getSystemStats(sessionToken?: string): Promise<SystemStats> {
-    this.resolveToken(sessionToken);
+  async getSystemStats(): Promise<SystemStats> {
+    this.resolveToken();
     return { ...this.mockStats };
   }
 
-  async getRecentIncidents(_limit: number = 20, sessionToken?: string): Promise<Incident[]> {
-    this.resolveToken(sessionToken);
+  async getRecentIncidents(_limit: number = 20): Promise<Incident[]> {
+    this.resolveToken();
     return [];
   }
 
-  async getRecentAudits(_limit: number = 50, sessionToken?: string): Promise<AuditLog[]> {
-    this.resolveToken(sessionToken);
+  async getRecentAudits(_limit: number = 50): Promise<AuditLog[]> {
+    this.resolveToken();
     return [
       {
         id: 'aud-01',
@@ -434,13 +522,13 @@ export class MockDevelopmentApi implements ITemperaApi {
     ];
   }
 
-  async triggerBackup(sessionToken?: string): Promise<string> {
-    this.resolveToken(sessionToken);
+  async triggerBackup(): Promise<string> {
+    this.resolveToken();
     return 'C:\\ProgramData\\TEMPERA\\backups\\tempera_backup_manual_mock.db';
   }
 
-  async checkBackupIntegrity(_filePath: string, sessionToken?: string): Promise<boolean> {
-    this.resolveToken(sessionToken);
+  async checkBackupIntegrity(_filePath: string): Promise<boolean> {
+    this.resolveToken();
     return true;
   }
 }

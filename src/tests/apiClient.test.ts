@@ -8,12 +8,62 @@ import {
   createApiClient,
   setTokenProvider,
   setSessionInvalidHandler,
+  ApiError,
+  ApiErrorKind,
+  classifyError,
 } from '@/services/apiClient';
 
 describe('TEMPERA Servicios y Capa de Abstracción de API', () => {
   afterEach(() => {
     setTokenProvider(null);
     setSessionInvalidHandler(null);
+  });
+
+  describe('Clasificación Tipada de Errores (ApiError & ApiErrorKind)', () => {
+    it('debe clasificar correctamente errores de autenticación', () => {
+      const authErrors = [
+        'Acceso denegado: Se requiere sesión autenticada.',
+        'Acceso denegado: Sesión inexistente o token no reconocido.',
+        'Acceso denegado: Sesión expirada por inactividad.',
+        'Acceso denegado: Sesión expirada por duración máxima.',
+        'Acceso denegado: Sesión revocada.',
+        'Acceso denegado: Cuenta inactiva o en cuarentena.',
+        'Credenciales no válidas o acceso restringido.',
+        'Acceso denegado: La cuenta requiere cambio obligatorio de contraseña antes de operar.',
+      ];
+
+      for (const msg of authErrors) {
+        const err = classifyError(msg);
+        expect(err).toBeInstanceOf(ApiError);
+        expect(err.kind).toBe(ApiErrorKind.Authentication);
+      }
+    });
+
+    it('debe clasificar correctamente errores de autorización y alcance territorial sin invalidar sesión', () => {
+      const authzErrors = [
+        "Acceso denegado: No tiene el permiso requerido 'tempera:temperature:create'.",
+        'Acceso denegado: Jurisdicción denegada: El usuario no tiene permisos sobre la instalación solicitada.',
+        'Acceso denegado: Operación fuera de su alcance territorial.',
+        'Acceso denegado: No tiene permisos suficientes para asignar este rol.',
+        'Acceso denegado: No puede revocar a un usuario con rol de igual o mayor jerarquía.',
+        'Acceso denegado: Se requiere rol con alcance global para esta operación.',
+        'Usuario no autorizado para modificar configuración.',
+      ];
+
+      for (const msg of authzErrors) {
+        const err = classifyError(msg);
+        expect(err).toBeInstanceOf(ApiError);
+        expect(err.kind).toBe(ApiErrorKind.Authorization);
+      }
+    });
+
+    it('debe clasificar errores de validación, not found y sistema', () => {
+      expect(classifyError('Identificador inválido').kind).toBe(ApiErrorKind.Validation);
+      expect(classifyError('Parámetros requeridos faltantes').kind).toBe(ApiErrorKind.Validation);
+      expect(classifyError('Equipo no encontrado en la base de datos').kind).toBe(ApiErrorKind.NotFound);
+      expect(classifyError('Termómetro no existe').kind).toBe(ApiErrorKind.NotFound);
+      expect(classifyError('Error de disco SQLite: IO error').kind).toBe(ApiErrorKind.System);
+    });
   });
 
   describe('Protección de Servicios de Dominio ante Ausencia de Sesión', () => {
@@ -211,7 +261,7 @@ describe('TEMPERA Servicios y Capa de Abstracción de API', () => {
       vi.doUnmock('@tauri-apps/api/core');
     });
 
-    it('debe notificar al handler de invalidación si el backend rechaza la sesión', async () => {
+    it('debe notificar al handler de invalidación si el backend rechaza la sesión por autenticación', async () => {
       const mockInvoke = vi.fn();
       vi.doMock('@tauri-apps/api/core', () => ({
         invoke: mockInvoke,
@@ -226,6 +276,36 @@ describe('TEMPERA Servicios y Capa de Abstracción de API', () => {
 
       await expect(desktopApi.getAreas()).rejects.toThrow('Sesión expirada por inactividad');
       expect(invalidationSpy).toHaveBeenCalledWith('Sesión expirada por inactividad');
+
+      vi.doUnmock('@tauri-apps/api/core');
+    });
+
+    it('NO debe notificar al handler de invalidación si el rechazo es por falta de permisos o jurisdicción territorial', async () => {
+      const mockInvoke = vi.fn();
+      vi.doMock('@tauri-apps/api/core', () => ({
+        invoke: mockInvoke,
+      }));
+
+      const invalidationSpy = vi.fn();
+      setTokenProvider(() => 'valid-token-limited-user');
+      setSessionInvalidHandler(invalidationSpy);
+
+      const desktopApi = new TauriDesktopApi();
+      mockInvoke.mockRejectedValueOnce(
+        'Acceso denegado: Jurisdicción denegada: El usuario no tiene permisos sobre la instalación solicitada.'
+      );
+
+      let caughtError: unknown;
+      try {
+        await desktopApi.getAreas();
+      } catch (err) {
+        caughtError = err;
+      }
+
+      expect(caughtError).toBeInstanceOf(ApiError);
+      expect((caughtError as ApiError).kind).toBe(ApiErrorKind.Authorization);
+      // El handler de sesión NO debe haber sido invocado: el usuario sigue teniendo sesión válida
+      expect(invalidationSpy).not.toHaveBeenCalled();
 
       vi.doUnmock('@tauri-apps/api/core');
     });
@@ -249,3 +329,4 @@ describe('TEMPERA Servicios y Capa de Abstracción de API', () => {
     });
   });
 });
+
