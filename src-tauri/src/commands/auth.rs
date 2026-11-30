@@ -123,3 +123,29 @@ pub fn logout(
 
     Ok(LogoutResponse::success())
 }
+
+/// Comando IPC para cambio de contraseña en autoservicio.
+/// La identidad del usuario se deriva estrictamente del token de sesión autenticado.
+/// No se acepta ningún `user_id` desde el cliente.
+#[tauri::command]
+pub fn change_password(
+    db: State<DbState>,
+    session_token: String,
+    current_password: String,
+    new_password: String,
+) -> Result<(), String> {
+    let current_pw = RawPassword::new(current_password);
+    let new_pw = RawPassword::new(new_password);
+
+    db.with_write_conn(|conn| {
+        auth::change_user_password(conn, &session_token, &current_pw, &new_pw)
+    })
+    .map_err(|e| {
+        log::error!("Fallo durante el cambio de contraseña: {}", e);
+        match e {
+            crate::error::TemperaError::Validation(msg) => msg,
+            crate::error::TemperaError::Unauthorized(msg) => msg,
+            _ => "Error interno del sistema durante el cambio de contraseña.".to_string(),
+        }
+    })
+}

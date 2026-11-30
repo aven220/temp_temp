@@ -4,7 +4,7 @@
 // ==============================================================================
 
 import React from 'react';
-import { ThermometerSnowflake, ShieldCheck, Clock } from 'lucide-react';
+import { ThermometerSnowflake, ShieldCheck, Clock, CheckCircle2 } from 'lucide-react';
 import { LoginForm } from './LoginForm';
 import { useAuth } from '@/hooks/useAuth';
 
@@ -13,7 +13,7 @@ export interface LoginViewProps {
 }
 
 export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
-  const { status, error, expirationReason, login, resetError } = useAuth();
+  const { status, error, expirationReason, successMessage, login, resetError } = useAuth();
 
   const handleLoginSubmit = async (username: string, password: string) => {
     const result = await login(username, password);
@@ -38,6 +38,20 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
             <div>
               <span className="font-semibold">Sesión finalizada: </span>
               <span>{expirationReason}</span>
+            </div>
+          </div>
+        )}
+
+        {/* Banner de Éxito de Operación (ej. cambio de contraseña) */}
+        {successMessage && (
+          <div
+            role="status"
+            className="mb-4 p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs flex items-center gap-2.5 shadow-xs animate-in fade-in duration-200"
+          >
+            <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+            <div>
+              <span className="font-semibold">Operación exitosa: </span>
+              <span>{successMessage}</span>
             </div>
           </div>
         )}

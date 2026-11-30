@@ -17,6 +17,7 @@ use super::crypto::{self, RawPassword};
 use super::models::{
     AuthenticatedUser, AuthenticationFailureReason, AuthenticationResult,
 };
+use super::session::{self, hash_session_token};
 
 /// Umbral máximo de intentos fallidos antes de bloquear la cuenta.
 pub const MAX_FAILED_ATTEMPTS: i64 = 5;
@@ -794,6 +795,168 @@ pub fn reset_user_password(
     if rows_affected == 0 {
         return Err(TemperaError::NotFound(format!("Usuario con ID {} no encontrado para reinicio de contraseña", user_id)));
     }
+
+    Ok(())
+}
+
+/// Cambia de forma segura y atómica la contraseña del usuario derivado estrictamente de su token de sesión.
+///
+/// Principios de seguridad (PROMPT 03B.5E):
+/// 1. La identidad se deriva exclusivamente del token de sesión autenticado; no se acepta ningún user_id externo.
+/// 2. Se verifica la contraseña actual mediante Argon2id. Si es errónea, la sesión permanece intacta.
+/// 3. Se valida la nueva contraseña según las políticas institucionales de TEMPERA:
+///    - No vacía.
+///    - Longitud mínima de al menos 8 caracteres.
+///    - Diferente de la contraseña actual.
+/// 4. Se genera el nuevo hash PHC Argon2id con parámetros canónicos y control de concurrencia.
+/// 5. En una transacción inmediata SQLite única y atómica:
+///    - Se actualiza `users`: nuevo hash, `password_changed_at_utc = now`, `must_change_password = 0`,
+///      `failed_login_attempts = 0`, `locked_until_utc = NULL`, `authorization_version = authorization_version + 1`.
+///    - Se revocan todas las sesiones activas del usuario con motivo 'PASSWORD_CHANGED'.
+///    - Se inserta registro en `audit_logs` con acción 'PASSWORD_CHANGED' (y en `audit_trail` si existe).
+///    - Cero secretos registrados en auditoría o logs técnicos.
+pub fn change_user_password(
+    conn: &mut Connection,
+    session_token: &str,
+    current_password: &RawPassword,
+    new_password: &RawPassword,
+) -> TemperaResult<()> {
+    // 1. Validación de presencia del token de sesión
+    if session_token.trim().is_empty() {
+        return Err(TemperaError::Unauthorized("Token de sesión requerido.".into()));
+    }
+
+    // 2. Autenticación y derivación estricta de identidad desde la sesión
+    //    `authenticate_session` valida sesión activa, no expirada, no revocada, usuario activo y no en cuarentena.
+    let auth_ctx = crate::auth::rbac::authenticate_session(conn, session_token)?;
+    let user_id = &auth_ctx.user_id;
+
+    // 3. Validación de la política de contraseñas de la nueva contraseña
+    let new_pw_str = new_password.as_str();
+    if new_pw_str.trim().is_empty() {
+        return Err(TemperaError::Validation("La nueva contraseña no puede estar vacía.".into()));
+    }
+    if new_pw_str.chars().count() < 8 {
+        return Err(TemperaError::Validation("La nueva contraseña debe tener al menos 8 caracteres.".into()));
+    }
+    if current_password.as_str() == new_pw_str {
+        return Err(TemperaError::Validation("La nueva contraseña debe ser diferente de la contraseña actual.".into()));
+    }
+
+    // 4. Verificación de la contraseña actual del usuario mediante Argon2id
+    let stored_hash: String = conn
+        .query_row(
+            "SELECT password_hash FROM users WHERE id = ?1",
+            params![user_id],
+            |r| r.get(0),
+        )
+        .map_err(TemperaError::Database)?;
+
+    let is_current_valid = crypto::verify_password(current_password.as_str(), &stored_hash)?;
+    if !is_current_valid {
+        return Err(TemperaError::Validation("Contraseña actual incorrecta.".into()));
+    }
+
+    // 5. Generación del nuevo hash Argon2id (fuera del bloqueo SQLite para evitar contención de bloqueo)
+    let new_phc = crypto::hash_password(new_pw_str)?;
+    let now_utc = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let token_hash = hash_session_token(session_token);
+
+    // 6. Transacción atómica e inmediata en SQLite
+    let tx = ImmediateTx::begin(conn)?;
+
+    // 6.1. Re-verificación atómica: verificar que la sesión sigue activa (no revocada concurrentemente)
+    let session_active: bool = tx
+        .query_row(
+            "SELECT COUNT(1) FROM user_sessions WHERE session_token_hash = ?1 AND is_revoked = 0",
+            params![token_hash],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|c| c > 0)
+        .unwrap_or(false);
+
+    if !session_active {
+        return Err(TemperaError::Unauthorized("Sesión revocada o no válida.".into()));
+    }
+
+    // 6.2. Re-verificación atómica: comprobar que no hubo cambio concurrente de contraseña
+    let current_db_hash: String = tx
+        .query_row(
+            "SELECT password_hash FROM users WHERE id = ?1",
+            params![user_id],
+            |r| r.get(0),
+        )
+        .map_err(TemperaError::Database)?;
+
+    if current_db_hash != stored_hash {
+        return Err(TemperaError::Validation("La contraseña ya ha sido modificada por otra operación concurrente.".into()));
+    }
+
+    // 6.3. Actualizar tabla users
+    let rows_affected = tx.execute(
+        "UPDATE users 
+         SET password_hash = ?1,
+             password_changed_at_utc = ?2,
+             must_change_password = 0,
+             failed_login_attempts = 0,
+             locked_until_utc = NULL,
+             authorization_version = authorization_version + 1,
+             updated_at = ?2
+         WHERE id = ?3",
+        params![new_phc, now_utc, user_id],
+    )?;
+
+    if rows_affected == 0 {
+        return Err(TemperaError::NotFound(format!(
+            "Usuario con ID {} no encontrado para actualización de contraseña",
+            user_id
+        )));
+    }
+
+    // 6.4. Revocar de forma inmediata todas las sesiones activas del usuario
+    tx.execute(
+        "UPDATE user_sessions 
+         SET is_revoked = 1,
+             revoked_reason = 'PASSWORD_CHANGED'
+         WHERE user_id = ?1 AND is_revoked = 0",
+        params![user_id],
+    )?;
+
+    // 6.5. Registro inmutable en audit_logs (cero secretos)
+    let audit_id = format!("aud-pwd-{}", uuid::Uuid::new_v4());
+    tx.execute(
+        "INSERT INTO audit_logs (id, user_id, action, entity_type, entity_id, details)
+         VALUES (?1, ?2, 'PASSWORD_CHANGED', 'user', ?2, 'Cambio de contraseña exitoso; sesiones previas revocadas.')",
+        params![audit_id, user_id],
+    )?;
+
+    // 6.6. Registro en audit_trail con encadenamiento criptográfico si la tabla existe
+    let has_audit_trail: bool = tx
+        .query_row(
+            "SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = 'audit_trail'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|c| c > 0)
+        .unwrap_or(false);
+
+    if has_audit_trail {
+        let _ = session::log_session_audit_entry(
+            &tx,
+            Some(user_id),
+            "PASSWORD_CHANGED",
+            user_id,
+            None,
+            None,
+            Some("PASSWORD_CHANGED"),
+            None,
+            None,
+            &now_utc,
+        );
+    }
+
+    // 6.7. Confirmar transacción atómica
+    tx.commit()?;
 
     Ok(())
 }

@@ -8,6 +8,8 @@ pub mod rbac;
 mod tests;
 #[cfg(test)]
 mod session_tests;
+#[cfg(test)]
+mod password_tests;
 
 pub use crypto::{
     hash_password, verify_password, verify_dummy, needs_rehash, get_argon2_limiter,
@@ -22,7 +24,7 @@ pub use models::{
 };
 pub use service::{
     verify_user_credentials,
-    reset_user_password, unlock_user_account, MAX_FAILED_ATTEMPTS, LOCKOUT_MINUTES,
+    reset_user_password, unlock_user_account, change_user_password, MAX_FAILED_ATTEMPTS, LOCKOUT_MINUTES,
 };
 pub use session::{
     create_session, validate_session, revoke_session, invalidate_previous_sessions,

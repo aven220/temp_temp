@@ -35,6 +35,8 @@ export enum ApiErrorCode {
   AuthAccountRestricted = 'AUTH_ACCOUNT_RESTRICTED',
   AuthPermissionDenied = 'AUTH_PERMISSION_DENIED',
   AuthScopeDenied = 'AUTH_SCOPE_DENIED',
+  AuthCurrentPasswordIncorrect = 'AUTH_CURRENT_PASSWORD_INCORRECT',
+  AuthNewPasswordPolicyViolation = 'AUTH_NEW_PASSWORD_POLICY_VIOLATION',
   ValidationError = 'VALIDATION_ERROR',
   NotFound = 'NOT_FOUND',
   SystemError = 'SYSTEM_ERROR',
@@ -154,6 +156,26 @@ export function classifyError(errorMsg: string, originalErr?: unknown): ApiError
 
   // 4. Validation
   if (
+    lower.includes('contraseña actual incorrecta') ||
+    lower.includes('contrasena actual incorrecta') ||
+    lower.includes('la contraseña actual no es correcta')
+  ) {
+    return new ApiError(errorMsg, ApiErrorKind.Validation, ApiErrorCode.AuthCurrentPasswordIncorrect, originalErr);
+  }
+
+  if (
+    lower.includes('política de contraseña') ||
+    lower.includes('politica de contrasena') ||
+    lower.includes('al menos 8 caracteres') ||
+    lower.includes('diferente de la contraseña actual') ||
+    lower.includes('diferente de la contrasena actual') ||
+    lower.includes('la nueva contraseña no puede estar vacía') ||
+    lower.includes('la nueva contrasena no puede estar vacia')
+  ) {
+    return new ApiError(errorMsg, ApiErrorKind.Validation, ApiErrorCode.AuthNewPasswordPolicyViolation, originalErr);
+  }
+
+  if (
     lower.includes('inválido') ||
     lower.includes('invalido') ||
     lower.includes('validación') ||
@@ -191,6 +213,7 @@ export interface ITemperaApi {
   login(username: string, password: string): Promise<LoginResponse>;
   validateSession(sessionToken: string): Promise<ValidateSessionResponse>;
   logout(sessionToken: string): Promise<LogoutResponse>;
+  changePassword(currentPassword: string, newPassword: string): Promise<void>;
 
   // Temperatura (protegidos obligatoriamente vía globalTokenProvider)
   recordTemperature(input: NewRecordInput): Promise<TemperatureRecord>;
@@ -230,7 +253,12 @@ export class TauriDesktopApi implements ITemperaApi {
       // ÚNICAMENTE los errores de autenticación (sesión no válida / expirada / revocada)
       // deben activar el handler de invalidación de sesión.
       // Las denegaciones de autorización o alcance territorial NUNCA deben cerrar la sesión.
-      if (apiError.kind === ApiErrorKind.Authentication) {
+      // Errores de contraseña actual incorrecta o cuenta restringida NO deben invalidar la sesión activa.
+      if (
+        apiError.kind === ApiErrorKind.Authentication &&
+        apiError.code !== ApiErrorCode.AuthCurrentPasswordIncorrect &&
+        apiError.code !== ApiErrorCode.AuthAccountRestricted
+      ) {
         if (globalSessionInvalidHandler) {
           globalSessionInvalidHandler(apiError.message);
         }
@@ -253,6 +281,15 @@ export class TauriDesktopApi implements ITemperaApi {
 
   logout(sessionToken: string): Promise<LogoutResponse> {
     return this.invoke<LogoutResponse>('logout', { sessionToken });
+  }
+
+  changePassword(currentPassword: string, newPassword: string): Promise<void> {
+    const token = this.resolveToken();
+    return this.invoke<void>('change_password', {
+      sessionToken: token,
+      currentPassword,
+      newPassword,
+    });
   }
 
   // Comandos de Temperatura
@@ -376,17 +413,17 @@ export class MockDevelopmentApi implements ITemperaApi {
   ];
 
   // Métodos de Autenticación Mock
+  private mockUsers: Record<string, { name: string; mustChange: boolean }> = {
+    superadmin: { name: 'Administrador Principal', mustChange: false },
+    operario1: { name: 'Operario de Turno', mustChange: false },
+    auditor: { name: 'Auditor de Calidad', mustChange: false },
+    user_reset: { name: 'Usuario Con Reset Obligatorio', mustChange: true },
+  };
+
   async login(username: string, password: string): Promise<LoginResponse> {
     // Validación estricta de credenciales en mock (sin bypass)
-    const validUsers: Record<string, { name: string; mustChange: boolean }> = {
-      superadmin: { name: 'Administrador Principal', mustChange: false },
-      operario1: { name: 'Operario de Turno', mustChange: false },
-      auditor: { name: 'Auditor de Calidad', mustChange: false },
-      user_reset: { name: 'Usuario Con Reset Obligatorio', mustChange: true },
-    };
-
     const trimmedUser = username.trim().toLowerCase();
-    const userInfo = validUsers[trimmedUser];
+    const userInfo = this.mockUsers[trimmedUser];
 
     // Contraseña requerida no vacía y usuario existente
     if (!userInfo || !password || password.length < 4 || password === 'wrong_password') {
@@ -467,6 +504,27 @@ export class MockDevelopmentApi implements ITemperaApi {
       success: true,
       message: 'Sesión cerrada satisfactoriamente.',
     };
+  }
+
+  async changePassword(currentPassword: string, newPassword: string): Promise<void> {
+    this.resolveToken();
+    if (!currentPassword || currentPassword === 'wrong_password') {
+      throw new ApiError('Contraseña actual incorrecta.', ApiErrorKind.Validation, ApiErrorCode.AuthCurrentPasswordIncorrect);
+    }
+    if (!newPassword || newPassword.trim().length < 8) {
+      throw new ApiError('La nueva contraseña debe tener al menos 8 caracteres.', ApiErrorKind.Validation, ApiErrorCode.AuthNewPasswordPolicyViolation);
+    }
+    if (newPassword === currentPassword) {
+      throw new ApiError('La nueva contraseña debe ser diferente de la contraseña actual.', ApiErrorKind.Validation, ApiErrorCode.AuthNewPasswordPolicyViolation);
+    }
+    if (this.activeMockSession) {
+      const activeUser = this.activeMockSession.user.username.trim().toLowerCase();
+      if (this.mockUsers[activeUser]) {
+        this.mockUsers[activeUser].mustChange = false;
+      }
+      this.activeMockSession.user.must_change_password = false;
+      this.activeMockSession = null;
+    }
   }
 
   // Métodos de Dominio Mock protegidos con sesión obligatoria

@@ -132,6 +132,7 @@ pub fn run() {
             commands::auth::login,
             commands::auth::validate_session,
             commands::auth::logout,
+            commands::auth::change_password,
             commands::rbac::get_roles,
             commands::rbac::get_permissions_catalog,
             commands::rbac::get_user_authorization,

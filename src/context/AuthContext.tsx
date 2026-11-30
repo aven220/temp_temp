@@ -40,11 +40,14 @@ export interface AuthContextValue {
   user: VerifiedUserSummary | null;
   error: string | null;
   expirationReason: string | null;
+  successMessage: string | null;
   isPasswordChangeRequired: boolean;
   login: (username: string, password: string) => Promise<{ success: boolean; error?: string }>;
   logout: () => Promise<void>;
+  changePassword: (currentPassword: string, newPassword: string) => Promise<{ success: boolean; error?: string }>;
   validateSession: () => Promise<boolean>;
   resetError: () => void;
+  clearSuccessMessage: () => void;
   /**
    * Provee acceso al token activo de sesión para llamadas IPC autorizadas.
    * El token NUNCA se persiste en localStorage, sessionStorage ni cookies.
@@ -73,6 +76,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({
   const [user, setUser] = useState<VerifiedUserSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [expirationReason, setExpirationReason] = useState<string | null>(null);
+  const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
   // 1. Almacenamiento seguro en memoria (NUNCA expuesto a storage ni persistido)
   const tokenRef = useRef<string | null>(null);
@@ -231,6 +235,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({
       setStatus('authenticating');
       setError(null);
       setExpirationReason(null);
+      setSuccessMessage(null);
 
       try {
         const response = await apiClient.login(trimmedUser, password);
@@ -336,6 +341,42 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({
     }
   }, [apiClient, status, handleExpiration, purgeLocalSession]);
 
+  // Operación: Cambio Seguro de Contraseña (Autoservicio)
+  const changePassword = useCallback(
+    async (
+      currentPassword: string,
+      newPassword: string
+    ): Promise<{ success: boolean; error?: string }> => {
+      if (!currentPassword || !newPassword) {
+        return {
+          success: false,
+          error: 'Debe ingresar la contraseña actual y la nueva contraseña.',
+        };
+      }
+
+      try {
+        await apiClient.changePassword(currentPassword, newPassword);
+
+        // Al completar exitosamente, purgar inmediatamente la sesión en memoria
+        // ya que el backend revocó todas las sesiones activas del usuario.
+        purgeLocalSession('unauthenticated');
+        setSuccessMessage('Contraseña actualizada exitosamente. Inicie sesión con sus nuevas credenciales.');
+        return { success: true };
+      } catch (err) {
+        const errMsg =
+          typeof err === 'string'
+            ? err
+            : (err as Error)?.message || 'Error técnico durante el cambio de contraseña.';
+        return { success: false, error: errMsg };
+      }
+    },
+    [apiClient, purgeLocalSession]
+  );
+
+  const clearSuccessMessage = useCallback(() => {
+    setSuccessMessage(null);
+  }, []);
+
   const resetError = useCallback(() => {
     setError(null);
     if (status === 'error') {
@@ -354,11 +395,14 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({
     user,
     error,
     expirationReason,
+    successMessage,
     isPasswordChangeRequired,
     login,
     logout,
+    changePassword,
     validateSession,
     resetError,
+    clearSuccessMessage,
     getSessionToken,
   };
 
