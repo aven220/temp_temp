@@ -6,12 +6,14 @@ use crate::db::{backup, DbState};
 use crate::models::{AuditLog, Incident, SystemStats};
 
 #[tauri::command]
-pub fn get_system_stats(db: State<DbState>, session_token: Option<String>) -> Result<SystemStats, String> {
-    let token = session_token.ok_or_else(|| "Acceso denegado: Se requiere sesión autenticada.".to_string())?;
+pub fn get_system_stats(db: State<DbState>, session_token: String) -> Result<SystemStats, String> {
+    if session_token.trim().is_empty() {
+        return Err("Acceso denegado: Se requiere sesión autenticada.".to_string());
+    }
 
     let (areas_count, equipment_count, thermometers_count, records_today_count, active_incidents_count, sqlite_version, is_global) =
         db.with_write_conn(|conn| {
-            let auth_ctx = authorize_action(conn, &token, "reports:read", None)?;
+            let auth_ctx = authorize_action(conn, &session_token, "reports:read", None)?;
             let is_global = auth_ctx.is_global();
             let is_global_flag = is_global as i64;
             let user_id = &auth_ctx.user_id;
@@ -167,12 +169,14 @@ pub fn get_system_stats(db: State<DbState>, session_token: Option<String>) -> Re
 pub fn get_recent_incidents(
     db: State<DbState>,
     limit: i64,
-    session_token: Option<String>,
+    session_token: String,
 ) -> Result<Vec<Incident>, String> {
-    let token = session_token.ok_or_else(|| "Acceso denegado: Se requiere sesión autenticada.".to_string())?;
+    if session_token.trim().is_empty() {
+        return Err("Acceso denegado: Se requiere sesión autenticada.".to_string());
+    }
 
     db.with_write_conn(|conn| {
-        let auth_ctx = authorize_action(conn, &token, "incidents:read", None)?;
+        let auth_ctx = authorize_action(conn, &session_token, "incidents:read", None)?;
 
         let query = "
             SELECT i.id, i.thermometer_id, t.name, i.severity, i.title, i.description,
@@ -233,12 +237,14 @@ pub fn get_recent_incidents(
 pub fn get_recent_audits(
     db: State<DbState>,
     limit: i64,
-    session_token: Option<String>,
+    session_token: String,
 ) -> Result<Vec<AuditLog>, String> {
-    let token = session_token.ok_or_else(|| "Acceso denegado: Se requiere sesión autenticada.".to_string())?;
+    if session_token.trim().is_empty() {
+        return Err("Acceso denegado: Se requiere sesión autenticada.".to_string());
+    }
 
     db.with_write_conn(|conn| {
-        let auth_ctx = authorize_action(conn, &token, "audit:read", None)?;
+        let auth_ctx = authorize_action(conn, &session_token, "audit:read", None)?;
 
         let query = "
             SELECT al.id, al.user_id, al.action, al.entity_type, al.entity_id, al.details, al.created_at
@@ -313,13 +319,14 @@ pub fn get_recent_audits(
 #[tauri::command]
 pub fn trigger_backup(
     db: State<DbState>,
-    user_id: Option<String>,
-    session_token: Option<String>,
+    session_token: String,
 ) -> Result<String, String> {
-    let token = session_token.ok_or_else(|| "Acceso denegado: Se requiere sesión autenticada.".to_string())?;
+    if session_token.trim().is_empty() {
+        return Err("Acceso denegado: Se requiere sesión autenticada.".to_string());
+    }
 
     db.with_write_conn(|conn| {
-        let auth_ctx = authorize_action(conn, &token, "backups:create", None)?;
+        let auth_ctx = authorize_action(conn, &session_token, "backups:create", None)?;
         if auth_ctx.role != Role::Superadmin || !auth_ctx.is_global() {
             return Err(crate::error::TemperaError::Unauthorized(
                 "Acceso denegado: Los respaldos de base de datos son operaciones globales restringidas exclusivamente a SUPERADMIN".to_string()
@@ -327,14 +334,6 @@ pub fn trigger_backup(
         }
 
         // Protección de identidad: La identidad responsable se deriva estrictamente del contexto de sesión
-        if let Some(ref supplied_uid) = user_id {
-            if supplied_uid != &auth_ctx.user_id {
-                return Err(crate::error::TemperaError::Unauthorized(
-                    "Identidad manipulada: el user_id suministrado no coincide con la identidad autenticada de la sesión".to_string()
-                ));
-            }
-        }
-
         backup::create_sqlite_backup(conn, &db.backup_dir, Some(&auth_ctx.user_id), "manual")
     })
     .map_err(|e| e.to_string())
@@ -344,12 +343,14 @@ pub fn trigger_backup(
 pub fn check_backup_integrity(
     db: State<DbState>,
     file_path: String,
-    session_token: Option<String>,
+    session_token: String,
 ) -> Result<bool, String> {
-    let token = session_token.ok_or_else(|| "Acceso denegado: Se requiere sesión autenticada.".to_string())?;
+    if session_token.trim().is_empty() {
+        return Err("Acceso denegado: Se requiere sesión autenticada.".to_string());
+    }
 
     db.with_write_conn(|conn| {
-        let auth_ctx = authorize_action(conn, &token, "backups:read", None)?;
+        let auth_ctx = authorize_action(conn, &session_token, "backups:read", None)?;
         if auth_ctx.role != Role::Superadmin || !auth_ctx.is_global() {
             return Err(crate::error::TemperaError::Unauthorized(
                 "Acceso denegado: La verificación de respaldos es exclusiva de SUPERADMIN con alcance global".to_string()

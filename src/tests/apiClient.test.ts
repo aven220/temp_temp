@@ -1,53 +1,109 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { temperatureService } from '@/services/temperatureService';
 import { equipmentService } from '@/services/equipmentService';
 import { systemService } from '@/services/systemService';
-import { MockDevelopmentApi, TauriDesktopApi, createApiClient } from '@/services/apiClient';
+import {
+  MockDevelopmentApi,
+  TauriDesktopApi,
+  createApiClient,
+  setTokenProvider,
+  setSessionInvalidHandler,
+} from '@/services/apiClient';
 
 describe('TEMPERA Servicios y Capa de Abstracción de API', () => {
-  it('debe obtener las estadísticas del sistema sin error', async () => {
-    const stats = await systemService.getStats();
-    expect(stats).toBeDefined();
-    expect(stats.sqlite_version).toBeDefined();
-    expect(stats.records_today_count).toBeGreaterThanOrEqual(0);
+  afterEach(() => {
+    setTokenProvider(null);
+    setSessionInvalidHandler(null);
   });
 
-  it('debe listar áreas y equipos', async () => {
-    const areas = await equipmentService.getAreas();
-    expect(areas.length).toBeGreaterThan(0);
+  describe('Protección de Servicios de Dominio ante Ausencia de Sesión', () => {
+    it('debe abortar localmente las peticiones de dominio si no hay token disponible', async () => {
+      setTokenProvider(null);
 
-    const equips = await equipmentService.getByArea();
-    expect(equips.length).toBeGreaterThan(0);
-  });
+      await expect(systemService.getStats()).rejects.toThrow(
+        'Acceso denegado: Se requiere sesión autenticada.'
+      );
 
-  it('debe registrar una medición a través de temperatureService y calcular el estado', async () => {
-    const newRecord = await temperatureService.record({
-      thermometer_id: 'th-sensor-sup-01',
-      measured_temperature: 4.2,
-      user_id: 'usr-admin-001',
-      notes: 'Test automatizado de integración',
+      await expect(equipmentService.getAreas()).rejects.toThrow(
+        'Acceso denegado: Se requiere sesión autenticada.'
+      );
+
+      await expect(equipmentService.getByArea()).rejects.toThrow(
+        'Acceso denegado: Se requiere sesión autenticada.'
+      );
+
+      await expect(equipmentService.getThermometers()).rejects.toThrow(
+        'Acceso denegado: Se requiere sesión autenticada.'
+      );
+
+      await expect(
+        temperatureService.record({
+          thermometer_id: 'th-sensor-sup-01',
+          measured_temperature: 4.2,
+        })
+      ).rejects.toThrow('Acceso denegado: Se requiere sesión autenticada.');
+
+      await expect(temperatureService.getRecent()).rejects.toThrow(
+        'Acceso denegado: Se requiere sesión autenticada.'
+      );
+
+      await expect(systemService.getRecentIncidents()).rejects.toThrow(
+        'Acceso denegado: Se requiere sesión autenticada.'
+      );
+
+      await expect(systemService.getAuditLogs()).rejects.toThrow(
+        'Acceso denegado: Se requiere sesión autenticada.'
+      );
+
+      await expect(systemService.createBackup()).rejects.toThrow(
+        'Acceso denegado: Se requiere sesión autenticada.'
+      );
+
+      await expect(systemService.checkBackupIntegrity('backup.db')).rejects.toThrow(
+        'Acceso denegado: Se requiere sesión autenticada.'
+      );
     });
 
-    expect(newRecord.id).toBeDefined();
-    expect(newRecord.final_temperature).toBe(4.2);
-    expect(newRecord.status).toBe('optimal');
-  });
+    it('debe ejecutar los servicios con éxito cuando se provee un token de sesión válido', async () => {
+      setTokenProvider(() => 'mock-valid-session-token');
 
-  it('debe rechazar mediciones con valores inválidos', async () => {
-    await expect(
-      temperatureService.record({
+      const stats = await systemService.getStats();
+      expect(stats).toBeDefined();
+      expect(stats.sqlite_version).toBeDefined();
+      expect(stats.records_today_count).toBeGreaterThanOrEqual(0);
+
+      const areas = await equipmentService.getAreas();
+      expect(areas.length).toBeGreaterThan(0);
+
+      const equips = await equipmentService.getByArea();
+      expect(equips.length).toBeGreaterThan(0);
+
+      const newRecord = await temperatureService.record({
         thermometer_id: 'th-sensor-sup-01',
-        measured_temperature: NaN,
-        user_id: 'usr-admin-001',
-      })
-    ).rejects.toThrow();
-  });
+        measured_temperature: 4.2,
+        notes: 'Test automatizado de integración',
+      });
+      expect(newRecord.id).toBeDefined();
+      expect(newRecord.final_temperature).toBe(4.2);
+      expect(newRecord.status).toBe('optimal');
 
-  it('debe permitir generar y verificar backups a través de la capa de servicios', async () => {
-    const backupPath = await systemService.createBackup('usr-admin-001');
-    expect(backupPath).toBeDefined();
-    const isIntegrityOk = await systemService.checkBackupIntegrity(backupPath);
-    expect(isIntegrityOk).toBe(true);
+      const backupPath = await systemService.createBackup();
+      expect(backupPath).toBeDefined();
+
+      const isIntegrityOk = await systemService.checkBackupIntegrity(backupPath);
+      expect(isIntegrityOk).toBe(true);
+    });
+
+    it('debe rechazar mediciones con valores inválidos antes de invocar la API', async () => {
+      setTokenProvider(() => 'mock-valid-session-token');
+
+      await expect(
+        temperatureService.record({
+          thermometer_id: 'th-sensor-sup-01',
+          measured_temperature: NaN,
+        })
+      ).rejects.toThrow('La temperatura medida debe ser un número válido.');
+    });
   });
 
   describe('MockDevelopmentApi — Comandos de Autenticación', () => {
@@ -85,8 +141,8 @@ describe('TEMPERA Servicios y Capa de Abstracción de API', () => {
     });
   });
 
-  describe('TauriDesktopApi — Invocación IPC', () => {
-    it('debe invocar los comandos IPC nativos de Tauri correspondientes', async () => {
+  describe('TauriDesktopApi — Invocación IPC y Gestión Centralizada de Sesión', () => {
+    it('debe invocar los comandos IPC nativos de autenticación correspondientes', async () => {
       const mockInvoke = vi.fn();
       vi.doMock('@tauri-apps/api/core', () => ({
         invoke: mockInvoke,
@@ -114,6 +170,62 @@ describe('TEMPERA Servicios y Capa de Abstracción de API', () => {
       const logoutRes = await desktopApi.logout('tauri-token-abc');
       expect(mockInvoke).toHaveBeenCalledWith('logout', { sessionToken: 'tauri-token-abc' });
       expect(logoutRes.success).toBe(true);
+
+      vi.doUnmock('@tauri-apps/api/core');
+    });
+
+    it('debe inyectar transparentemente el token activo en comandos de dominio', async () => {
+      const mockInvoke = vi.fn();
+      vi.doMock('@tauri-apps/api/core', () => ({
+        invoke: mockInvoke,
+      }));
+
+      setTokenProvider(() => 'injected-session-token-xyz');
+      const desktopApi = new TauriDesktopApi();
+
+      mockInvoke.mockResolvedValueOnce([]);
+      await desktopApi.getAreas();
+      expect(mockInvoke).toHaveBeenCalledWith('get_areas', { sessionToken: 'injected-session-token-xyz' });
+
+      mockInvoke.mockResolvedValueOnce({
+        id: 'rec-123',
+        user_id: 'usr-op-01',
+        measured_temperature: 4.5,
+      });
+      await desktopApi.recordTemperature({
+        thermometer_id: 'th-01',
+        measured_temperature: 4.5,
+      });
+      expect(mockInvoke).toHaveBeenCalledWith('record_temperature', {
+        input: { thermometer_id: 'th-01', measured_temperature: 4.5 },
+        sessionToken: 'injected-session-token-xyz',
+      });
+
+      // triggerBackup no debe incluir userId en el payload
+      mockInvoke.mockResolvedValueOnce('path/to/backup.db');
+      await desktopApi.triggerBackup();
+      expect(mockInvoke).toHaveBeenCalledWith('trigger_backup', {
+        sessionToken: 'injected-session-token-xyz',
+      });
+
+      vi.doUnmock('@tauri-apps/api/core');
+    });
+
+    it('debe notificar al handler de invalidación si el backend rechaza la sesión', async () => {
+      const mockInvoke = vi.fn();
+      vi.doMock('@tauri-apps/api/core', () => ({
+        invoke: mockInvoke,
+      }));
+
+      const invalidationSpy = vi.fn();
+      setTokenProvider(() => 'expired-token');
+      setSessionInvalidHandler(invalidationSpy);
+
+      const desktopApi = new TauriDesktopApi();
+      mockInvoke.mockRejectedValueOnce('Sesión expirada por inactividad');
+
+      await expect(desktopApi.getAreas()).rejects.toThrow('Sesión expirada por inactividad');
+      expect(invalidationSpy).toHaveBeenCalledWith('Sesión expirada por inactividad');
 
       vi.doUnmock('@tauri-apps/api/core');
     });

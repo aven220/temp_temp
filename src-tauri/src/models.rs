@@ -115,6 +115,7 @@ pub struct NewRecordInput {
     pub thermometer_id: String,
     pub measured_temperature: f64,
     pub schedule_id: Option<String>,
-    pub user_id: String,
+    #[serde(default)]
+    pub user_id: Option<String>,
     pub notes: Option<String>,
 }

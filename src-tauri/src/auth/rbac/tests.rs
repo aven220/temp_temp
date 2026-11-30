@@ -2128,4 +2128,234 @@ mod tests {
         let outside_err = outside_res.unwrap_err().to_string();
         assert!(outside_err.contains("fuera de la jurisdicción") || outside_err.contains("alcance"));
     }
+
+    // -------------------------------------------------------------------------
+    // PRUEBA 31: Securización integral de comandos IPC y validación obligatoria de sesión (PROMPT 03B.5D)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_31_ipc_mandatory_session_token_validation() {
+        let mut conn = create_test_rbac_db();
+
+        // 1. Tokens vacíos y en blanco: deben fallar cerrado de inmediato
+        let empty_tokens = ["", "   ", "\t", "\n"];
+        for bad_tok in empty_tokens {
+            assert!(bad_tok.trim().is_empty(), "Token debe ser detectado como vacío o en blanco");
+            let res = authorize_action(&mut conn, bad_tok, "measurements:read", None);
+            assert!(res.is_err(), "Token vacío/en blanco debe ser denegado");
+        }
+
+        // 2. Token malformado o inexistente
+        let invalid_token = "tok-inexistente-1234567890abcdef12345678";
+        let res_inv = authorize_action(&mut conn, invalid_token, "measurements:read", None);
+        assert!(res_inv.is_err(), "Token inexistente debe ser denegado");
+        let err_inv = res_inv.unwrap_err().to_string();
+        assert!(err_inv.contains("Sesión inexistente o token no reconocido") || err_inv.contains("Unauthorized"));
+
+        // 3. Token con expiración por inactividad (idle timeout: 15 minutos)
+        let token_idle = login_user(&mut conn, "usr-op-01", "operador1", "OPERATOR_IN_CHARGE");
+        conn.execute(
+            "UPDATE user_sessions SET idle_expires_at_utc = '2020-01-01T00:00:00Z'",
+            [],
+        ).unwrap();
+        let res_idle = authorize_action(&mut conn, &token_idle, "measurements:read", None);
+        assert!(res_idle.is_err(), "Sesión expirada por inactividad debe ser denegada");
+        let err_idle = res_idle.unwrap_err().to_string();
+        assert!(err_idle.contains("inactividad"));
+
+        // 4. Token con expiración absoluta (max duration: 8 horas)
+        let token_abs = login_user(&mut conn, "usr-op-01", "operador1", "OPERATOR_IN_CHARGE");
+        conn.execute(
+            "UPDATE user_sessions SET expires_at_utc = '2020-01-01T00:00:00Z'",
+            [],
+        ).unwrap();
+        let res_abs = authorize_action(&mut conn, &token_abs, "measurements:read", None);
+        assert!(res_abs.is_err(), "Sesión expirada por duración absoluta debe ser denegada");
+        let err_abs = res_abs.unwrap_err().to_string();
+        assert!(err_abs.contains("límite de tiempo absoluto"));
+
+        // 5. Token revocado explícitamente (Logout)
+        let token_rev = login_user(&mut conn, "usr-op-01", "operador1", "OPERATOR_IN_CHARGE");
+        crate::auth::revoke_session(&mut conn, &token_rev, "MANUAL_LOGOUT").unwrap();
+        let res_rev = authorize_action(&mut conn, &token_rev, "measurements:read", None);
+        assert!(res_rev.is_err(), "Sesión revocada debe ser denegada");
+        let err_rev = res_rev.unwrap_err().to_string();
+        assert!(err_rev.contains("revocada"));
+
+        // 6. Token de usuario desactivado o puesto en cuarentena con sesión preexistente
+        let token_deact = login_user(&mut conn, "usr-op-01", "operador1", "OPERATOR_IN_CHARGE");
+        conn.execute("UPDATE users SET is_active = 0 WHERE id = 'usr-op-01'", []).unwrap();
+        let res_deact = authorize_action(&mut conn, &token_deact, "measurements:read", None);
+        assert!(res_deact.is_err(), "Sesión de usuario desactivado debe ser denegada");
+        let err_deact = res_deact.unwrap_err().to_string();
+        assert!(err_deact.contains("inactiva o en cuarentena"));
+    }
+
+    // -------------------------------------------------------------------------
+    // PRUEBA 32: Anti-Spoofing y derivación forzosa de identidad en backend (PROMPT 03B.5D)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_32_anti_spoofing_identity_derivation_record_temperature() {
+        let mut conn = create_test_rbac_db();
+        // Deshabilitar temporalmente el trigger de solo lectura de legacy para probar la inserción en temperature_records
+        conn.execute("DROP TRIGGER IF EXISTS trg_legacy_lock_insert_temperature_records", []).unwrap();
+
+        // Asignar alcance de medición al operador
+        assign_scope(
+            &mut conn,
+            "usr-admin-001",
+            "usr-op-01",
+            ScopeType::Point,
+            None,
+            None,
+            None,
+            Some("th-01"),
+            "Alcance sonda nevera A",
+        ).unwrap();
+
+        let token_op = login_user(&mut conn, "usr-op-01", "operador1", "OPERATOR_IN_CHARGE");
+
+        // Payload simulado donde un atacante intenta suplantar al superadministrador
+        let spoofed_payload_uid = Some("usr-admin-001".to_string());
+        let thermometer_id = "th-01";
+        let measured_temp = 12.5; // Temperatura crítica fuera de rango [2.0, 8.0] para forzar creación de incidencia
+
+        // 1. Autorización en backend
+        let target = TargetResource::MeasurementPoint(thermometer_id.to_string());
+        let auth_ctx = authorize_action(&mut conn, &token_op, "measurements:create", Some(&target))
+            .expect("Operador con alcance debe ser autorizado");
+
+        // 2. Comprobar que la identidad derivada de la sesión es usr-op-01
+        let actor_user_id = auth_ctx.user_id.clone();
+        let actor_username = auth_ctx.username.clone();
+        assert_eq!(actor_user_id, "usr-op-01", "La identidad derivada debe ser la del token de sesión");
+        assert_eq!(actor_username, "operador1", "El username derivado debe coincidir con la sesión");
+        assert_ne!(actor_user_id, spoofed_payload_uid.as_deref().unwrap(), "Debe diferir del payload malicioso");
+
+        // 3. Ejecutar transacción de registro usando exclusivamente la identidad derivada
+        let record_id = format!("rec-anti-spoof-{}", Uuid::new_v4());
+        let incident_id = format!("inc-anti-spoof-{}", Uuid::new_v4());
+        let audit_id = format!("aud-anti-spoof-{}", Uuid::new_v4());
+        let now = chrono::Local::now().to_rfc3339();
+
+        let tx = conn.transaction().unwrap();
+
+        // Insertar medición
+        tx.execute(
+            "INSERT INTO temperature_records (
+                id, thermometer_id, schedule_id, user_id, measured_temperature,
+                calibration_applied, final_temperature, status, recorded_at, notes
+            ) VALUES (?1, ?2, NULL, ?3, ?4, 0.1, 12.6, 'critical', ?5, 'Prueba anti-spoofing')",
+            rusqlite::params![&record_id, thermometer_id, &actor_user_id, measured_temp, &now],
+        ).unwrap();
+
+        // Insertar incidencia disparada
+        tx.execute(
+            "INSERT INTO incidents (
+                id, measurement_point_id, incident_type, severity, description,
+                status, reported_by_user_id, reported_at_utc
+            ) VALUES (?1, 'th-01', 'THERMAL_DEVIATION_CRITICAL', 'CRITICAL', 'Alarma crítica', 'OPEN', ?2, ?3)",
+            rusqlite::params![&incident_id, &actor_user_id, &now],
+        ).unwrap();
+
+        // Insertar auditoría
+        tx.execute(
+            "INSERT INTO audit_logs (id, user_id, action, entity_type, entity_id, details)
+             VALUES (?1, ?2, 'RECORD_TEMPERATURE', 'temperature_record', ?3, 'Medición crítica')",
+            rusqlite::params![&audit_id, &actor_user_id, &record_id],
+        ).unwrap();
+
+        tx.commit().unwrap();
+
+        // 4. Verificaciones forenses en SQLite:
+        // A. temperature_records tiene user_id = 'usr-op-01'
+        let rec_uid: String = conn.query_row(
+            "SELECT user_id FROM temperature_records WHERE id = ?1",
+            [&record_id],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(rec_uid, "usr-op-01", "temperature_records debe registrar al actor de la sesión");
+
+        // B. incidents tiene reported_by_user_id = 'usr-op-01'
+        let inc_uid: String = conn.query_row(
+            "SELECT reported_by_user_id FROM incidents WHERE id = ?1",
+            [&incident_id],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(inc_uid, "usr-op-01", "incidents debe registrar al actor de la sesión");
+
+        // C. audit_logs tiene user_id = 'usr-op-01'
+        let aud_uid: String = conn.query_row(
+            "SELECT user_id FROM audit_logs WHERE id = ?1",
+            [&audit_id],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(aud_uid, "usr-op-01", "audit_logs debe registrar al actor de la sesión");
+
+        // D. Verificación negativa absoluta: Ninguna de las 3 tablas tiene el ID suplantado 'usr-admin-001' para estos registros
+        let spoofed_in_rec: i64 = conn.query_row(
+            "SELECT COUNT(1) FROM temperature_records WHERE id = ?1 AND user_id = 'usr-admin-001'",
+            [&record_id],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(spoofed_in_rec, 0, "El user_id suplantado NO debe existir en temperature_records");
+
+        let spoofed_in_inc: i64 = conn.query_row(
+            "SELECT COUNT(1) FROM incidents WHERE id = ?1 AND reported_by_user_id = 'usr-admin-001'",
+            [&incident_id],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(spoofed_in_inc, 0, "El user_id suplantado NO debe existir en incidents");
+
+        let spoofed_in_aud: i64 = conn.query_row(
+            "SELECT COUNT(1) FROM audit_logs WHERE id = ?1 AND user_id = 'usr-admin-001'",
+            [&audit_id],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(spoofed_in_aud, 0, "El user_id suplantado NO debe existir en audit_logs");
+    }
+
+    // -------------------------------------------------------------------------
+    // PRUEBA 33: trigger_backup deriva el actor estrictamente del token de sesión (PROMPT 03B.5D)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_33_backup_identity_derived_strictly_from_session() {
+        let mut conn = create_test_rbac_db();
+
+        let token_super = login_user(&mut conn, "usr-admin-001", "superadmin1", "SUPERADMIN");
+        let token_op = login_user(&mut conn, "usr-op-01", "operador1", "OPERATOR_IN_CHARGE");
+
+        // 1. Operador intentando backups:create -> Denegado
+        let res_op = authorize_action(&mut conn, &token_op, "backups:create", None);
+        assert!(res_op.is_err(), "Operador no tiene permiso backups:create");
+
+        // 2. Superadmin autorizado
+        let auth_super = authorize_action(&mut conn, &token_super, "backups:create", None).unwrap();
+        assert_eq!(auth_super.role, Role::Superadmin);
+        assert!(auth_super.is_global());
+
+        // 3. Crear backup pasando None en user_id de cliente: se usa Some(&auth_super.user_id)
+        let temp_backup_dir = std::env::temp_dir().join(format!("tempera_backup_33_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_backup_dir).unwrap();
+
+        let backup_path = crate::db::backup::create_sqlite_backup(
+            &conn,
+            &temp_backup_dir,
+            Some(&auth_super.user_id),
+            "manual",
+        ).expect("Superadmin debe poder crear respaldo");
+
+        assert!(std::path::Path::new(&backup_path).exists(), "El archivo de respaldo físico debe existir");
+
+        // 4. Verificar que audit_logs registró al actor superadmin derivado de la sesión
+        let (aud_user_id, aud_action): (String, String) = conn.query_row(
+            "SELECT user_id, action FROM audit_logs WHERE action = 'BACKUP_CREATED' ORDER BY created_at DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).expect("Debe existir log de auditoría para BACKUP_CREATED");
+
+        assert_eq!(aud_user_id, "usr-admin-001", "El responsable en auditoría debe ser usr-admin-001 derivado de la sesión");
+        assert_eq!(aud_action, "BACKUP_CREATED");
+
+        let _ = std::fs::remove_dir_all(&temp_backup_dir);
+    }
 }

@@ -5,11 +5,13 @@ use crate::db::DbState;
 use crate::models::{Area, Equipment, Thermometer};
 
 #[tauri::command]
-pub fn get_areas(db: State<DbState>, session_token: Option<String>) -> Result<Vec<Area>, String> {
-    let token = session_token.ok_or_else(|| "Acceso denegado: Se requiere sesión autenticada.".to_string())?;
+pub fn get_areas(db: State<DbState>, session_token: String) -> Result<Vec<Area>, String> {
+    if session_token.trim().is_empty() {
+        return Err("Acceso denegado: Se requiere sesión autenticada.".to_string());
+    }
 
     db.with_write_conn(|conn| {
-        let auth_ctx = authorize_action(conn, &token, "areas:read", None)?;
+        let auth_ctx = authorize_action(conn, &session_token, "areas:read", None)?;
 
         let query = "
             SELECT a.id, a.name, a.code, a.description, a.is_active, a.created_at
@@ -60,9 +62,11 @@ pub fn get_areas(db: State<DbState>, session_token: Option<String>) -> Result<Ve
 pub fn get_equipment_by_area(
     db: State<DbState>,
     area_id: Option<String>,
-    session_token: Option<String>,
+    session_token: String,
 ) -> Result<Vec<Equipment>, String> {
-    let token = session_token.ok_or_else(|| "Acceso denegado: Se requiere sesión autenticada.".to_string())?;
+    if session_token.trim().is_empty() {
+        return Err("Acceso denegado: Se requiere sesión autenticada.".to_string());
+    }
 
     db.with_write_conn(|conn| {
         if let Some(ref aid) = area_id {
@@ -78,7 +82,7 @@ pub fn get_equipment_by_area(
             }
 
             // Validar autorización estricta sobre el área objetivo
-            let _auth_ctx = authorize_action(conn, &token, "equipment:read", Some(&TargetResource::Area(aid.clone())))?;
+            let _auth_ctx = authorize_action(conn, &session_token, "equipment:read", Some(&TargetResource::Area(aid.clone())))?;
 
             let query = "
                 SELECT e.id, e.area_id, a.name, e.name, e.code, e.brand, e.model, e.serial_number, e.equipment_type, e.is_active, e.notes, e.created_at
@@ -96,7 +100,7 @@ pub fn get_equipment_by_area(
             Ok(list)
         } else {
             // Si area_id es None, validar permiso general y restringir SQL a los alcances autorizados del usuario
-            let auth_ctx = authorize_action(conn, &token, "equipment:read", None)?;
+            let auth_ctx = authorize_action(conn, &session_token, "equipment:read", None)?;
 
             let query = "
                 SELECT e.id, e.area_id, a.name, e.name, e.code, e.brand, e.model, e.serial_number, e.equipment_type, e.is_active, e.notes, e.created_at
@@ -152,9 +156,11 @@ fn map_equipment_row(row: &rusqlite::Row) -> rusqlite::Result<Equipment> {
 pub fn get_thermometers(
     db: State<DbState>,
     equipment_id: Option<String>,
-    session_token: Option<String>,
+    session_token: String,
 ) -> Result<Vec<Thermometer>, String> {
-    let token = session_token.ok_or_else(|| "Acceso denegado: Se requiere sesión autenticada.".to_string())?;
+    if session_token.trim().is_empty() {
+        return Err("Acceso denegado: Se requiere sesión autenticada.".to_string());
+    }
 
     db.with_write_conn(|conn| {
         if let Some(ref eid) = equipment_id {
@@ -175,7 +181,7 @@ pub fn get_thermometers(
             }
 
             // Validar autorización estricta sobre el equipo objetivo
-            let _auth_ctx = authorize_action(conn, &token, "measurement_points:read", Some(&TargetResource::Equipment(eid.clone())))?;
+            let _auth_ctx = authorize_action(conn, &session_token, "measurement_points:read", Some(&TargetResource::Equipment(eid.clone())))?;
 
             let query = "
                 SELECT t.id, t.equipment_id, e.name, t.name, t.code, t.location_in_equipment,
@@ -196,7 +202,7 @@ pub fn get_thermometers(
             Ok(list)
         } else {
             // Si equipment_id es None, validar permiso general y restringir SQL a los alcances autorizados del usuario
-            let auth_ctx = authorize_action(conn, &token, "measurement_points:read", None)?;
+            let auth_ctx = authorize_action(conn, &session_token, "measurement_points:read", None)?;
 
             let query = "
                 SELECT t.id, t.equipment_id, e.name, t.name, t.code, t.location_in_equipment,

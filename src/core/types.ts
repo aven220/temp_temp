@@ -112,6 +112,6 @@ export interface NewRecordInput {
   thermometer_id: string;
   measured_temperature: number;
   schedule_id?: string;
-  user_id: string;
+  user_id?: string;
   notes?: string;
 }

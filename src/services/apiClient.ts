@@ -18,6 +18,24 @@ import type {
   VerifiedUserSummary,
 } from '@/core/authTypes';
 
+// Abstracción de provisión de token e invalidación de sesión
+export type TokenProvider = () => string | null;
+export type SessionInvalidHandler = (reason?: string) => void;
+
+let globalTokenProvider: TokenProvider | null = null;
+let globalSessionInvalidHandler: SessionInvalidHandler | null = null;
+
+export const setTokenProvider = (provider: TokenProvider | null): void => {
+  globalTokenProvider = provider;
+};
+
+export const setSessionInvalidHandler = (handler: SessionInvalidHandler | null): void => {
+  globalSessionInvalidHandler = handler;
+};
+
+export const getTokenProvider = (): TokenProvider | null => globalTokenProvider;
+export const getSessionInvalidHandler = (): SessionInvalidHandler | null => globalSessionInvalidHandler;
+
 export interface ITemperaApi {
   // Autenticación & Sesión
   login(username: string, password: string): Promise<LoginResponse>;
@@ -25,34 +43,53 @@ export interface ITemperaApi {
   logout(sessionToken: string): Promise<LogoutResponse>;
 
   // Temperatura
-  recordTemperature(input: NewRecordInput): Promise<TemperatureRecord>;
-  getRecentRecords(limit?: number): Promise<TemperatureRecord[]>;
+  recordTemperature(input: NewRecordInput, sessionToken?: string): Promise<TemperatureRecord>;
+  getRecentRecords(limit?: number, sessionToken?: string): Promise<TemperatureRecord[]>;
 
   // Equipamiento
-  getAreas(): Promise<Area[]>;
-  getEquipmentByArea(areaId?: string): Promise<Equipment[]>;
-  getThermometers(equipmentId?: string): Promise<Thermometer[]>;
+  getAreas(sessionToken?: string): Promise<Area[]>;
+  getEquipmentByArea(areaId?: string, sessionToken?: string): Promise<Equipment[]>;
+  getThermometers(equipmentId?: string, sessionToken?: string): Promise<Thermometer[]>;
 
   // Sistema, Auditoría & Backup
-  getSystemStats(): Promise<SystemStats>;
-  getRecentIncidents(limit?: number): Promise<Incident[]>;
-  getRecentAudits(limit?: number): Promise<AuditLog[]>;
-  triggerBackup(userId?: string): Promise<string>;
-  checkBackupIntegrity(filePath: string): Promise<boolean>;
+  getSystemStats(sessionToken?: string): Promise<SystemStats>;
+  getRecentIncidents(limit?: number, sessionToken?: string): Promise<Incident[]>;
+  getRecentAudits(limit?: number, sessionToken?: string): Promise<AuditLog[]>;
+  triggerBackup(sessionToken?: string): Promise<string>;
+  checkBackupIntegrity(filePath: string, sessionToken?: string): Promise<boolean>;
 }
 
 // 1. Implementación Nativa de Escritorio vía Tauri 2 IPC
 export class TauriDesktopApi implements ITemperaApi {
+  private resolveToken(explicitToken?: string): string {
+    const token = explicitToken || globalTokenProvider?.();
+    if (!token || !token.trim()) {
+      throw new Error('Acceso denegado: Se requiere sesión autenticada.');
+    }
+    return token;
+  }
+
   private async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
     try {
       const { invoke } = await import('@tauri-apps/api/core');
       return await invoke<T>(cmd, args);
     } catch (err) {
+      const errorMsg = typeof err === 'string' ? err : (err as Error)?.message || 'Error en backend';
+      // Comprobar si el error indica sesión no válida / expirada / revocada para notificar a AuthContext
+      if (
+        errorMsg.includes('Se requiere sesión autenticada') ||
+        errorMsg.includes('Sesión inexistente o token no reconocido') ||
+        errorMsg.includes('Sesión expirada') ||
+        errorMsg.includes('Sesión revocada') ||
+        errorMsg.includes('Cuenta inactiva o en cuarentena')
+      ) {
+        if (globalSessionInvalidHandler) {
+          globalSessionInvalidHandler(errorMsg);
+        }
+      }
       // Registrar el error técnico sin exponer contraseñas ni secretos en logs
       console.error(`[TauriDesktopApi] Error invocando comando IPC '${cmd}':`, err);
-      throw new Error(
-        typeof err === 'string' ? err : (err as Error)?.message || 'Error en backend'
-      );
+      throw new Error(errorMsg);
     }
   }
 
@@ -70,46 +107,56 @@ export class TauriDesktopApi implements ITemperaApi {
   }
 
   // Comandos de Temperatura
-  recordTemperature(input: NewRecordInput): Promise<TemperatureRecord> {
-    return this.invoke<TemperatureRecord>('record_temperature', { input });
+  recordTemperature(input: NewRecordInput, sessionToken?: string): Promise<TemperatureRecord> {
+    const token = this.resolveToken(sessionToken);
+    return this.invoke<TemperatureRecord>('record_temperature', { input, sessionToken: token });
   }
 
-  getRecentRecords(limit: number = 50): Promise<TemperatureRecord[]> {
-    return this.invoke<TemperatureRecord[]>('get_recent_records', { limit });
+  getRecentRecords(limit: number = 50, sessionToken?: string): Promise<TemperatureRecord[]> {
+    const token = this.resolveToken(sessionToken);
+    return this.invoke<TemperatureRecord[]>('get_recent_records', { limit, sessionToken: token });
   }
 
   // Comandos de Equipamiento
-  getAreas(): Promise<Area[]> {
-    return this.invoke<Area[]>('get_areas');
+  getAreas(sessionToken?: string): Promise<Area[]> {
+    const token = this.resolveToken(sessionToken);
+    return this.invoke<Area[]>('get_areas', { sessionToken: token });
   }
 
-  getEquipmentByArea(areaId?: string): Promise<Equipment[]> {
-    return this.invoke<Equipment[]>('get_equipment_by_area', { areaId });
+  getEquipmentByArea(areaId?: string, sessionToken?: string): Promise<Equipment[]> {
+    const token = this.resolveToken(sessionToken);
+    return this.invoke<Equipment[]>('get_equipment_by_area', { areaId, sessionToken: token });
   }
 
-  getThermometers(equipmentId?: string): Promise<Thermometer[]> {
-    return this.invoke<Thermometer[]>('get_thermometers', { equipmentId });
+  getThermometers(equipmentId?: string, sessionToken?: string): Promise<Thermometer[]> {
+    const token = this.resolveToken(sessionToken);
+    return this.invoke<Thermometer[]>('get_thermometers', { equipmentId, sessionToken: token });
   }
 
   // Comandos de Sistema, Auditoría y Backup
-  getSystemStats(): Promise<SystemStats> {
-    return this.invoke<SystemStats>('get_system_stats');
+  getSystemStats(sessionToken?: string): Promise<SystemStats> {
+    const token = this.resolveToken(sessionToken);
+    return this.invoke<SystemStats>('get_system_stats', { sessionToken: token });
   }
 
-  getRecentIncidents(limit: number = 20): Promise<Incident[]> {
-    return this.invoke<Incident[]>('get_recent_incidents', { limit });
+  getRecentIncidents(limit: number = 20, sessionToken?: string): Promise<Incident[]> {
+    const token = this.resolveToken(sessionToken);
+    return this.invoke<Incident[]>('get_recent_incidents', { limit, sessionToken: token });
   }
 
-  getRecentAudits(limit: number = 50): Promise<AuditLog[]> {
-    return this.invoke<AuditLog[]>('get_recent_audits', { limit });
+  getRecentAudits(limit: number = 50, sessionToken?: string): Promise<AuditLog[]> {
+    const token = this.resolveToken(sessionToken);
+    return this.invoke<AuditLog[]>('get_recent_audits', { limit, sessionToken: token });
   }
 
-  triggerBackup(userId?: string): Promise<string> {
-    return this.invoke<string>('trigger_backup', { userId });
+  triggerBackup(sessionToken?: string): Promise<string> {
+    const token = this.resolveToken(sessionToken);
+    return this.invoke<string>('trigger_backup', { sessionToken: token });
   }
 
-  checkBackupIntegrity(filePath: string): Promise<boolean> {
-    return this.invoke<boolean>('check_backup_integrity', { filePath });
+  checkBackupIntegrity(filePath: string, sessionToken?: string): Promise<boolean> {
+    const token = this.resolveToken(sessionToken);
+    return this.invoke<boolean>('check_backup_integrity', { filePath, sessionToken: token });
   }
 }
 
@@ -121,6 +168,20 @@ export class MockDevelopmentApi implements ITemperaApi {
     expiresAt: number;
     idleExpiresAt: number;
   } | null = null;
+
+  private resolveToken(explicitToken?: string): string {
+    const token = explicitToken || globalTokenProvider?.() || this.activeMockSession?.token;
+    if (!token || !token.trim()) {
+      throw new Error('Acceso denegado: Se requiere sesión autenticada.');
+    }
+    if (this.activeMockSession && this.activeMockSession.token !== token) {
+      if (globalSessionInvalidHandler) {
+        globalSessionInvalidHandler('Sesión no válida o inexistente.');
+      }
+      throw new Error('Acceso denegado: Sesión inexistente o token no reconocido.');
+    }
+    return token;
+  }
 
   private mockStats: SystemStats = {
     areas_count: 1,
@@ -259,8 +320,11 @@ export class MockDevelopmentApi implements ITemperaApi {
     };
   }
 
-  // Métodos de Dominio Mock
-  async recordTemperature(input: NewRecordInput): Promise<TemperatureRecord> {
+  // Métodos de Dominio Mock protegidos con sesión obligatoria
+  async recordTemperature(input: NewRecordInput, sessionToken?: string): Promise<TemperatureRecord> {
+    this.resolveToken(sessionToken);
+    const activeUser = this.activeMockSession?.user.username || 'usr-admin-001';
+    const activeFullName = this.activeMockSession?.user.full_name || 'Administrador Principal';
     const final_temp = input.measured_temperature;
     const status =
       final_temp < 2.0 || final_temp > 8.0
@@ -273,7 +337,8 @@ export class MockDevelopmentApi implements ITemperaApi {
       thermometer_id: input.thermometer_id,
       thermometer_name: 'Sensor Digital Bandeja Superior',
       equipment_name: 'Nevera de Biológicos 01',
-      user_id: input.user_id,
+      user_id: activeUser,
+      user_name: activeFullName,
       measured_temperature: input.measured_temperature,
       calibration_applied: 0,
       final_temperature: final_temp,
@@ -287,11 +352,13 @@ export class MockDevelopmentApi implements ITemperaApi {
     return rec;
   }
 
-  async getRecentRecords(): Promise<TemperatureRecord[]> {
-    return [...this.mockRecords];
+  async getRecentRecords(limit: number = 50, sessionToken?: string): Promise<TemperatureRecord[]> {
+    this.resolveToken(sessionToken);
+    return [...this.mockRecords].slice(0, limit);
   }
 
-  async getAreas(): Promise<Area[]> {
+  async getAreas(sessionToken?: string): Promise<Area[]> {
+    this.resolveToken(sessionToken);
     return [
       {
         id: 'area-farmacia-01',
@@ -304,11 +371,12 @@ export class MockDevelopmentApi implements ITemperaApi {
     ];
   }
 
-  async getEquipmentByArea(): Promise<Equipment[]> {
+  async getEquipmentByArea(areaId?: string, sessionToken?: string): Promise<Equipment[]> {
+    this.resolveToken(sessionToken);
     return [
       {
         id: 'eq-refri-bio-01',
-        area_id: 'area-farmacia-01',
+        area_id: areaId || 'area-farmacia-01',
         area_name: 'Cadena de Frío y Farmacia',
         name: 'Nevera de Biológicos 01',
         code: 'EQ-REF-01',
@@ -321,11 +389,12 @@ export class MockDevelopmentApi implements ITemperaApi {
     ];
   }
 
-  async getThermometers(): Promise<Thermometer[]> {
+  async getThermometers(equipmentId?: string, sessionToken?: string): Promise<Thermometer[]> {
+    this.resolveToken(sessionToken);
     return [
       {
         id: 'th-sensor-sup-01',
-        equipment_id: 'eq-refri-bio-01',
+        equipment_id: equipmentId || 'eq-refri-bio-01',
         equipment_name: 'Nevera de Biológicos 01',
         name: 'Sensor Digital Bandeja Superior',
         code: 'TH-BIO-01',
@@ -342,15 +411,18 @@ export class MockDevelopmentApi implements ITemperaApi {
     ];
   }
 
-  async getSystemStats(): Promise<SystemStats> {
+  async getSystemStats(sessionToken?: string): Promise<SystemStats> {
+    this.resolveToken(sessionToken);
     return { ...this.mockStats };
   }
 
-  async getRecentIncidents(): Promise<Incident[]> {
+  async getRecentIncidents(_limit: number = 20, sessionToken?: string): Promise<Incident[]> {
+    this.resolveToken(sessionToken);
     return [];
   }
 
-  async getRecentAudits(): Promise<AuditLog[]> {
+  async getRecentAudits(_limit: number = 50, sessionToken?: string): Promise<AuditLog[]> {
+    this.resolveToken(sessionToken);
     return [
       {
         id: 'aud-01',
@@ -362,11 +434,13 @@ export class MockDevelopmentApi implements ITemperaApi {
     ];
   }
 
-  async triggerBackup(): Promise<string> {
+  async triggerBackup(sessionToken?: string): Promise<string> {
+    this.resolveToken(sessionToken);
     return 'C:\\ProgramData\\TEMPERA\\backups\\tempera_backup_manual_mock.db';
   }
 
-  async checkBackupIntegrity(): Promise<boolean> {
+  async checkBackupIntegrity(_filePath: string, sessionToken?: string): Promise<boolean> {
+    this.resolveToken(sessionToken);
     return true;
   }
 }

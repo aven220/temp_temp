@@ -13,7 +13,12 @@ import React, {
   useState,
 } from 'react';
 import type { VerifiedUserSummary } from '@/core/authTypes';
-import { api as defaultApi, type ITemperaApi } from '@/services/apiClient';
+import {
+  api as defaultApi,
+  setSessionInvalidHandler,
+  setTokenProvider,
+  type ITemperaApi,
+} from '@/services/apiClient';
 
 // Tiempos canónicos del sistema de autenticación de TEMPERA
 export const CANONICAL_IDLE_TIMEOUT_MS = 15 * 60 * 1000; // 15 minutos de inactividad
@@ -183,6 +188,19 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({
       clearSessionTimers();
     };
   }, [clearSessionTimers]);
+
+  // Registro global del proveedor de token e invalidación reactiva para el cliente API
+  useEffect(() => {
+    setTokenProvider(() => tokenRef.current);
+    setSessionInvalidHandler((reason) => {
+      handleExpiration(reason || 'Sesión no válida o expirada.');
+    });
+
+    return () => {
+      setTokenProvider(null);
+      setSessionInvalidHandler(null);
+    };
+  }, [handleExpiration]);
 
   // Operación: Iniciar Sesión (Login)
   const login = useCallback(

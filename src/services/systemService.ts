@@ -14,8 +14,8 @@ export const systemService = {
     return await api.getRecentAudits(limit);
   },
 
-  createBackup: async (userId?: string): Promise<string> => {
-    return await api.triggerBackup(userId);
+  createBackup: async (_userId?: string): Promise<string> => {
+    return await api.triggerBackup();
   },
 
   checkBackupIntegrity: async (filePath: string): Promise<boolean> => {
