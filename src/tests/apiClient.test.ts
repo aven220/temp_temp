@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { temperatureService } from '@/services/temperatureService';
 import { equipmentService } from '@/services/equipmentService';
 import { systemService } from '@/services/systemService';
-import { MockDevelopmentApi, TauriDesktopApi } from '@/services/apiClient';
+import { MockDevelopmentApi, TauriDesktopApi, createApiClient } from '@/services/apiClient';
 
 describe('TEMPERA Servicios y Capa de Abstracción de API', () => {
   it('debe obtener las estadísticas del sistema sin error', async () => {
@@ -116,6 +116,24 @@ describe('TEMPERA Servicios y Capa de Abstracción de API', () => {
       expect(logoutRes.success).toBe(true);
 
       vi.doUnmock('@tauri-apps/api/core');
+    });
+  });
+
+  describe('createApiClient — Selección segura de entorno (Test 17)', () => {
+    it('debe seleccionar estrictamente TauriDesktopApi en producción y nunca MockDevelopmentApi', () => {
+      const prodApi = createApiClient({ isProd: true, isTauri: false });
+      expect(prodApi).toBeInstanceOf(TauriDesktopApi);
+      expect(prodApi).not.toBeInstanceOf(MockDevelopmentApi);
+    });
+
+    it('debe permitir MockDevelopmentApi en desarrollo cuando no se detecta entorno Tauri', () => {
+      const devMockApi = createApiClient({ isProd: false, isTauri: false });
+      expect(devMockApi).toBeInstanceOf(MockDevelopmentApi);
+    });
+
+    it('debe seleccionar TauriDesktopApi en desarrollo si se detecta entorno Tauri', () => {
+      const devTauriApi = createApiClient({ isProd: false, isTauri: true });
+      expect(devTauriApi).toBeInstanceOf(TauriDesktopApi);
     });
   });
 });

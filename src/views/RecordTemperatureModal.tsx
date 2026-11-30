@@ -6,6 +6,7 @@ interface RecordTemperatureModalProps {
   isOpen: boolean;
   onClose: () => void;
   thermometers: Thermometer[];
+  operatorId?: string;
   onRecordCreated: () => void;
   onSubmit: (input: NewRecordInput) => Promise<void>;
 }
@@ -14,6 +15,7 @@ export const RecordTemperatureModal: React.FC<RecordTemperatureModalProps> = ({
   isOpen,
   onClose,
   thermometers,
+  operatorId,
   onRecordCreated,
   onSubmit,
 }) => {
@@ -82,7 +84,7 @@ export const RecordTemperatureModal: React.FC<RecordTemperatureModalProps> = ({
       await onSubmit({
         thermometer_id: selectedThermometerId,
         measured_temperature: parsedTemp,
-        user_id: 'usr-admin-001',
+        user_id: operatorId || '',
         notes: notes.trim() ? notes.trim() : undefined,
       });
 

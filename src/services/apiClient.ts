@@ -372,12 +372,30 @@ export class MockDevelopmentApi implements ITemperaApi {
 }
 
 // Factoría para determinar si estamos dentro de Tauri Desktop o en entorno Web/Test
-const isTauriEnvironment = (): boolean => {
+export const isTauriEnvironment = (): boolean => {
   return (
     typeof window !== 'undefined' && ('__TAURI_INTERNALS__' in window || '__TAURI__' in window)
   );
 };
 
-export const api: ITemperaApi = isTauriEnvironment()
-  ? new TauriDesktopApi()
-  : new MockDevelopmentApi();
+/**
+ * Resuelve la instancia de la API garantizando que una compilación de producción
+ * NUNCA seleccione accidentalmente MockDevelopmentApi.
+ */
+export const createApiClient = (env?: { isProd?: boolean; isTauri?: boolean }): ITemperaApi => {
+  const isProd =
+    env?.isProd !== undefined
+      ? env.isProd
+      : Boolean((import.meta as unknown as { env?: { PROD?: boolean } }).env?.PROD);
+  const isTauri = env?.isTauri !== undefined ? env.isTauri : isTauriEnvironment();
+
+  if (isProd) {
+    // En producción se requiere estrictamente la API nativa de Tauri
+    return new TauriDesktopApi();
+  }
+
+  // En desarrollo o testing aislado en navegador
+  return isTauri ? new TauriDesktopApi() : new MockDevelopmentApi();
+};
+
+export const api: ITemperaApi = createApiClient();

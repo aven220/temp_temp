@@ -10,7 +10,10 @@ import {
   RefreshCw,
   HardDrive,
   CheckCircle2,
+  LogOut,
+  Loader2,
 } from 'lucide-react';
+import { useAuth } from '@/hooks/useAuth';
 
 export type NavTab = 'dashboard' | 'equipment' | 'audit' | 'reports';
 
@@ -25,6 +28,14 @@ interface AppLayoutProps {
   children: ReactNode;
 }
 
+export const getInitials = (name?: string): string => {
+  if (!name) return 'OP';
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return 'OP';
+  if (parts.length === 1) return parts[0].substring(0, 2).toUpperCase();
+  return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+};
+
 export const AppLayout: React.FC<AppLayoutProps> = ({
   currentTab,
   onSelectTab,
@@ -35,6 +46,11 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
   dbSizeBytes = 0,
   children,
 }) => {
+  const { user, logout, status } = useAuth();
+
+  const handleLogout = async () => {
+    await logout();
+  };
   const formatBytes = (bytes: number) => {
     if (bytes === 0) return '0 KB';
     const k = 1024;
@@ -148,15 +164,43 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
                 Modo: <strong>Monopuesto Seguro</strong>
               </span>
             </div>
-            <div className="flex items-center gap-2">
-              <div className="w-8 h-8 rounded-full bg-teal-100 text-teal-800 font-bold text-xs flex items-center justify-center border border-teal-200">
-                SA
+
+            {/* Identidad Real del Operador */}
+            <div className="flex items-center gap-2.5 pl-2 border-l border-slate-200">
+              <div
+                className="w-8 h-8 rounded-full bg-blue-100 text-blue-800 font-bold text-xs flex items-center justify-center border border-blue-200 select-none"
+                title={user?.full_name || 'Operador'}
+              >
+                {getInitials(user?.full_name)}
               </div>
               <div className="text-left text-xs">
-                <div className="font-semibold text-slate-800">Superadministrador</div>
-                <div className="text-[11px] text-slate-500">Auditoría Habilitada</div>
+                <div className="font-semibold text-slate-800 leading-tight">
+                  {user?.full_name || 'Operador Autenticado'}
+                </div>
+                <div className="text-[11px] text-slate-500 leading-tight font-mono">
+                  @{user?.username || 'usuario'}
+                </div>
               </div>
             </div>
+
+            {/* Acción de Cierre de Sesión */}
+            <button
+              type="button"
+              onClick={handleLogout}
+              disabled={status === 'logging_out'}
+              title="Cerrar sesión"
+              aria-label="Cerrar sesión"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-slate-600 hover:text-rose-700 hover:bg-rose-50 border border-slate-200 transition-colors cursor-pointer disabled:opacity-50"
+            >
+              {status === 'logging_out' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <LogOut className="w-3.5 h-3.5" />
+              )}
+              <span className="hidden sm:inline">
+                {status === 'logging_out' ? 'Saliendo...' : 'Cerrar sesión'}
+              </span>
+            </button>
           </div>
         </header>
 

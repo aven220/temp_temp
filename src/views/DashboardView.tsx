@@ -214,7 +214,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       <StatusBadge status={r.status} />
                     </td>
                     <td className="px-4 py-3 text-slate-500">
-                      {r.user_name || 'Superadministrador'}
+                      {r.user_name || r.user_id || '—'}
                     </td>
                     <td className="px-4 py-3 text-slate-500 truncate max-w-xs">{r.notes || '—'}</td>
                   </tr>
