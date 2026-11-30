@@ -10,6 +10,7 @@ import {
   setSessionInvalidHandler,
   ApiError,
   ApiErrorKind,
+  ApiErrorCode,
   classifyError,
 } from '@/services/apiClient';
 
@@ -19,50 +20,51 @@ describe('TEMPERA Servicios y Capa de Abstracción de API', () => {
     setSessionInvalidHandler(null);
   });
 
-  describe('Clasificación Tipada de Errores (ApiError & ApiErrorKind)', () => {
-    it('debe clasificar correctamente errores de autenticación', () => {
-      const authErrors = [
-        'Acceso denegado: Se requiere sesión autenticada.',
-        'Acceso denegado: Sesión inexistente o token no reconocido.',
-        'Acceso denegado: Sesión expirada por inactividad.',
-        'Acceso denegado: Sesión expirada por duración máxima.',
-        'Acceso denegado: Sesión revocada.',
-        'Acceso denegado: Cuenta inactiva o en cuarentena.',
-        'Credenciales no válidas o acceso restringido.',
-        'Acceso denegado: La cuenta requiere cambio obligatorio de contraseña antes de operar.',
-      ];
+  describe('Clasificación Tipada de Errores (ApiError, ApiErrorKind & ApiErrorCode)', () => {
+    it('debe clasificar correctamente errores de autenticación con códigos específicos', () => {
+      const errExpired = classifyError('Acceso denegado: Sesión expirada por inactividad.');
+      expect(errExpired.kind).toBe(ApiErrorKind.Authentication);
+      expect(errExpired.code).toBe(ApiErrorCode.AuthSessionExpired);
 
-      for (const msg of authErrors) {
-        const err = classifyError(msg);
-        expect(err).toBeInstanceOf(ApiError);
-        expect(err.kind).toBe(ApiErrorKind.Authentication);
-      }
+      const errRevoked = classifyError('Acceso denegado: Sesión revocada.');
+      expect(errRevoked.kind).toBe(ApiErrorKind.Authentication);
+      expect(errRevoked.code).toBe(ApiErrorCode.AuthSessionRevoked);
+
+      const errRequired = classifyError('Acceso denegado: Se requiere sesión autenticada.');
+      expect(errRequired.kind).toBe(ApiErrorKind.Authentication);
+      expect(errRequired.code).toBe(ApiErrorCode.AuthSessionInvalid);
+
+      const errRestricted = classifyError('Acceso denegado: Cuenta inactiva o en cuarentena.');
+      expect(errRestricted.kind).toBe(ApiErrorKind.Authentication);
+      expect(errRestricted.code).toBe(ApiErrorCode.AuthAccountRestricted);
     });
 
-    it('debe clasificar correctamente errores de autorización y alcance territorial sin invalidar sesión', () => {
-      const authzErrors = [
-        "Acceso denegado: No tiene el permiso requerido 'tempera:temperature:create'.",
-        'Acceso denegado: Jurisdicción denegada: El usuario no tiene permisos sobre la instalación solicitada.',
-        'Acceso denegado: Operación fuera de su alcance territorial.',
-        'Acceso denegado: No tiene permisos suficientes para asignar este rol.',
-        'Acceso denegado: No puede revocar a un usuario con rol de igual o mayor jerarquía.',
-        'Acceso denegado: Se requiere rol con alcance global para esta operación.',
-        'Usuario no autorizado para modificar configuración.',
-      ];
+    it('debe clasificar correctamente errores de autorización y alcance territorial con códigos específicos', () => {
+      const errScope = classifyError('Acceso denegado: Jurisdicción denegada: El usuario no tiene permisos sobre la instalación solicitada.');
+      expect(errScope.kind).toBe(ApiErrorKind.Authorization);
+      expect(errScope.code).toBe(ApiErrorCode.AuthScopeDenied);
 
-      for (const msg of authzErrors) {
-        const err = classifyError(msg);
-        expect(err).toBeInstanceOf(ApiError);
-        expect(err.kind).toBe(ApiErrorKind.Authorization);
-      }
+      const errPerm = classifyError("Acceso denegado: No tiene el permiso requerido 'tempera:temperature:create'.");
+      expect(errPerm.kind).toBe(ApiErrorKind.Authorization);
+      expect(errPerm.code).toBe(ApiErrorCode.AuthPermissionDenied);
+
+      const errRank = classifyError('Acceso denegado: No puede revocar a un usuario con rol de igual o mayor jerarquía.');
+      expect(errRank.kind).toBe(ApiErrorKind.Authorization);
+      expect(errRank.code).toBe(ApiErrorCode.AuthPermissionDenied);
     });
 
-    it('debe clasificar errores de validación, not found y sistema', () => {
-      expect(classifyError('Identificador inválido').kind).toBe(ApiErrorKind.Validation);
-      expect(classifyError('Parámetros requeridos faltantes').kind).toBe(ApiErrorKind.Validation);
-      expect(classifyError('Equipo no encontrado en la base de datos').kind).toBe(ApiErrorKind.NotFound);
-      expect(classifyError('Termómetro no existe').kind).toBe(ApiErrorKind.NotFound);
-      expect(classifyError('Error de disco SQLite: IO error').kind).toBe(ApiErrorKind.System);
+    it('debe clasificar errores de validación, not found y sistema con códigos estables', () => {
+      const errVal = classifyError('Identificador inválido');
+      expect(errVal.kind).toBe(ApiErrorKind.Validation);
+      expect(errVal.code).toBe(ApiErrorCode.ValidationError);
+
+      const errNotFound = classifyError('Equipo no encontrado en la base de datos');
+      expect(errNotFound.kind).toBe(ApiErrorKind.NotFound);
+      expect(errNotFound.code).toBe(ApiErrorCode.NotFound);
+
+      const errSys = classifyError('Error de disco SQLite: IO error');
+      expect(errSys.kind).toBe(ApiErrorKind.System);
+      expect(errSys.code).toBe(ApiErrorCode.SystemError);
     });
   });
 

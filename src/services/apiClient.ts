@@ -27,68 +27,129 @@ export enum ApiErrorKind {
   System = 'SYSTEM',
 }
 
+// Códigos de error estables institucionales
+export enum ApiErrorCode {
+  AuthSessionInvalid = 'AUTH_SESSION_INVALID',
+  AuthSessionExpired = 'AUTH_SESSION_EXPIRED',
+  AuthSessionRevoked = 'AUTH_SESSION_REVOKED',
+  AuthAccountRestricted = 'AUTH_ACCOUNT_RESTRICTED',
+  AuthPermissionDenied = 'AUTH_PERMISSION_DENIED',
+  AuthScopeDenied = 'AUTH_SCOPE_DENIED',
+  ValidationError = 'VALIDATION_ERROR',
+  NotFound = 'NOT_FOUND',
+  SystemError = 'SYSTEM_ERROR',
+}
+
 export class ApiError extends Error {
   readonly kind: ApiErrorKind;
+  readonly code: ApiErrorCode;
   readonly originalError?: unknown;
 
-  constructor(message: string, kind: ApiErrorKind, originalError?: unknown) {
+  constructor(
+    message: string,
+    kind: ApiErrorKind,
+    code?: ApiErrorCode,
+    originalError?: unknown
+  ) {
     super(message);
     this.name = 'ApiError';
     this.kind = kind;
+    this.code = code || defaultCodeForKind(kind);
     this.originalError = originalError;
     Object.setPrototypeOf(this, ApiError.prototype);
+  }
+}
+
+function defaultCodeForKind(kind: ApiErrorKind): ApiErrorCode {
+  switch (kind) {
+    case ApiErrorKind.Authentication:
+      return ApiErrorCode.AuthSessionInvalid;
+    case ApiErrorKind.Authorization:
+      return ApiErrorCode.AuthPermissionDenied;
+    case ApiErrorKind.Validation:
+      return ApiErrorCode.ValidationError;
+    case ApiErrorKind.NotFound:
+      return ApiErrorCode.NotFound;
+    case ApiErrorKind.System:
+    default:
+      return ApiErrorCode.SystemError;
   }
 }
 
 export function classifyError(errorMsg: string, originalErr?: unknown): ApiError {
   const lower = errorMsg.toLowerCase();
 
-  // 1. Authorization: Verificación de permisos, jurisdicción, alcance territorial y jerarquía
+  // 1. Authorization: Jurisdicción, alcance territorial y falta de permisos
   if (
-    lower.includes('permiso requerido') ||
     lower.includes('jurisdicción') ||
     lower.includes('jurisdiccion') ||
     lower.includes('alcance territorial') ||
+    lower.includes('fuera de su alcance') ||
+    lower.includes('instalación solicitada')
+  ) {
+    return new ApiError(errorMsg, ApiErrorKind.Authorization, ApiErrorCode.AuthScopeDenied, originalErr);
+  }
+
+  if (
+    lower.includes('permiso requerido') ||
     lower.includes('no tiene permisos') ||
     lower.includes('permisos suficientes') ||
     lower.includes('no puede revocar') ||
     lower.includes('rol con alcance global') ||
     lower.includes('no está autorizado') ||
-    lower.includes('no autorizado') ||
-    lower.includes('fuera de su alcance')
+    lower.includes('no autorizado')
   ) {
-    return new ApiError(errorMsg, ApiErrorKind.Authorization, originalErr);
+    return new ApiError(errorMsg, ApiErrorKind.Authorization, ApiErrorCode.AuthPermissionDenied, originalErr);
   }
 
   // 2. Authentication: Sesión ausente, expirada, revocada, inválida o cuenta restringida
+  if (
+    lower.includes('sesión expirada') ||
+    lower.includes('sesion expirada') ||
+    lower.includes('inactividad') ||
+    lower.includes('duración máxima') ||
+    lower.includes('duracion maxima')
+  ) {
+    return new ApiError(errorMsg, ApiErrorKind.Authentication, ApiErrorCode.AuthSessionExpired, originalErr);
+  }
+
+  if (
+    lower.includes('sesión revocada') ||
+    lower.includes('sesion revocada') ||
+    lower.includes('finalizada')
+  ) {
+    return new ApiError(errorMsg, ApiErrorKind.Authentication, ApiErrorCode.AuthSessionRevoked, originalErr);
+  }
+
+  if (
+    lower.includes('cuenta inactiva') ||
+    lower.includes('cuarentena') ||
+    lower.includes('requiere cambio obligatorio de contraseña') ||
+    lower.includes('requiere cambio obligatorio de contrasena')
+  ) {
+    return new ApiError(errorMsg, ApiErrorKind.Authentication, ApiErrorCode.AuthAccountRestricted, originalErr);
+  }
+
   if (
     lower.includes('se requiere sesión autenticada') ||
     lower.includes('se requiere sesion autenticada') ||
     lower.includes('sesión inexistente') ||
     lower.includes('sesion inexistente') ||
     lower.includes('token no reconocido') ||
-    lower.includes('sesión expirada') ||
-    lower.includes('sesion expirada') ||
-    lower.includes('sesión revocada') ||
-    lower.includes('sesion revocada') ||
-    lower.includes('cuenta inactiva') ||
-    lower.includes('cuarentena') ||
     lower.includes('credenciales no válidas') ||
-    lower.includes('credenciales no validas') ||
-    lower.includes('requiere cambio obligatorio de contraseña') ||
-    lower.includes('requiere cambio obligatorio de contrasena')
+    lower.includes('credenciales no validas')
   ) {
-    return new ApiError(errorMsg, ApiErrorKind.Authentication, originalErr);
+    return new ApiError(errorMsg, ApiErrorKind.Authentication, ApiErrorCode.AuthSessionInvalid, originalErr);
   }
 
   // Fallback si contiene "acceso denegado" pero no coincidió con auth previa
   if (lower.includes('acceso denegado')) {
-    return new ApiError(errorMsg, ApiErrorKind.Authorization, originalErr);
+    return new ApiError(errorMsg, ApiErrorKind.Authorization, ApiErrorCode.AuthPermissionDenied, originalErr);
   }
 
   // 3. NotFound
   if (lower.includes('no encontrado') || lower.includes('no existe') || lower.includes('not found')) {
-    return new ApiError(errorMsg, ApiErrorKind.NotFound, originalErr);
+    return new ApiError(errorMsg, ApiErrorKind.NotFound, ApiErrorCode.NotFound, originalErr);
   }
 
   // 4. Validation
@@ -100,11 +161,11 @@ export function classifyError(errorMsg: string, originalErr?: unknown): ApiError
     lower.includes('requerido') ||
     lower.includes('rango')
   ) {
-    return new ApiError(errorMsg, ApiErrorKind.Validation, originalErr);
+    return new ApiError(errorMsg, ApiErrorKind.Validation, ApiErrorCode.ValidationError, originalErr);
   }
 
   // 5. System
-  return new ApiError(errorMsg, ApiErrorKind.System, originalErr);
+  return new ApiError(errorMsg, ApiErrorKind.System, ApiErrorCode.SystemError, originalErr);
 }
 
 // Abstracción de provisión de token e invalidación de sesión
