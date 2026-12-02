@@ -125,6 +125,7 @@ export function classifyError(errorMsg: string, originalErr?: unknown): ApiError
 
   if (
     lower.includes('cuenta inactiva') ||
+    lower.includes('usuario inactivo') ||
     lower.includes('cuarentena') ||
     lower.includes('requiere cambio obligatorio de contraseña') ||
     lower.includes('requiere cambio obligatorio de contrasena')
@@ -135,6 +136,8 @@ export function classifyError(errorMsg: string, originalErr?: unknown): ApiError
   if (
     lower.includes('se requiere sesión autenticada') ||
     lower.includes('se requiere sesion autenticada') ||
+    lower.includes('token de sesión requerido') ||
+    lower.includes('token de sesion requerido') ||
     lower.includes('sesión inexistente') ||
     lower.includes('sesion inexistente') ||
     lower.includes('token no reconocido') ||

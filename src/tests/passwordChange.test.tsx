@@ -7,8 +7,14 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { AuthProvider } from '@/context/AuthContext';
+import { useAuth } from '@/hooks/useAuth';
 import { AuthGate } from '@/App';
-import { MockDevelopmentApi } from '@/services/apiClient';
+import {
+  ApiError,
+  ApiErrorCode,
+  ApiErrorKind,
+  MockDevelopmentApi,
+} from '@/services/apiClient';
 
 describe('TEMPERA — Cambio de Contraseña Frontend (RestrictedAccessView & Auth Gate)', () => {
   let mockApi: MockDevelopmentApi;
@@ -211,5 +217,241 @@ describe('TEMPERA — Cambio de Contraseña Frontend (RestrictedAccessView & Aut
       // AppLayout / Dashboard montado
       expect(screen.getByRole('heading', { name: /panel de control/i })).toBeInTheDocument();
     });
+  });
+
+  // 7. Estado de procesamiento y prevención estricta de doble envío / solicitudes simultáneas
+  it('debe mostrar estado de procesamiento y bloquear doble clic o envíos simultáneos', async () => {
+    let resolveChange!: () => void;
+    const changePromise = new Promise<void>((resolve) => {
+      resolveChange = resolve;
+    });
+    const spyChange = vi.spyOn(mockApi, 'changePassword').mockReturnValueOnce(changePromise);
+
+    await renderWithPasswordChangeRequired();
+
+    fireEvent.change(screen.getByLabelText(/^contraseña actual$/i), {
+      target: { value: 'Tempera2026!' },
+    });
+    fireEvent.change(screen.getByLabelText(/^nueva contraseña$/i), {
+      target: { value: 'NuevaClaveRobusta2026!' },
+    });
+    fireEvent.change(screen.getByLabelText(/^confirmar nueva contraseña$/i), {
+      target: { value: 'NuevaClaveRobusta2026!' },
+    });
+
+    const submitBtn = screen.getByRole('button', { name: /actualizar contraseña y continuar/i });
+    const form = submitBtn.closest('form')!;
+
+    // Doble envío rápido y submit directo simultáneo
+    fireEvent.click(submitBtn);
+    fireEvent.click(submitBtn);
+    fireEvent.submit(form);
+
+    await waitFor(() => {
+      expect(screen.getByText(/actualizando contraseña\.\.\./i)).toBeInTheDocument();
+      expect(screen.getByLabelText(/^contraseña actual$/i)).toBeDisabled();
+      expect(screen.getByRole('button', { name: /cancelar y cerrar sesión/i })).toBeDisabled();
+    });
+
+    expect(spyChange).toHaveBeenCalledTimes(1);
+
+    resolveChange();
+
+    await waitFor(() => {
+      expect(screen.getByLabelText(/nombre de usuario/i)).toBeInTheDocument();
+    });
+  });
+
+  // 8. Logout durante operación en curso y respuesta IPC tardía
+  it('debe descartar respuesta tardía si el usuario cierra sesión mientras changePassword está en curso y nunca restaurar token', async () => {
+    let resolveChange!: () => void;
+    const pendingChange = new Promise<void>((resolve) => {
+      resolveChange = resolve;
+    });
+    vi.spyOn(mockApi, 'changePassword').mockReturnValueOnce(pendingChange);
+
+    const authApi: {
+      getToken: () => string | null;
+      changePassword: (cur: string, next: string) => Promise<{ success: boolean; error?: string }>;
+      logout: () => Promise<void>;
+    } = {
+      getToken: () => null,
+      changePassword: async () => ({ success: false }),
+      logout: async () => {},
+    };
+
+    const Probe = () => {
+      const auth = useAuth();
+      authApi.getToken = auth.getSessionToken;
+      authApi.changePassword = auth.changePassword;
+      authApi.logout = auth.logout;
+      return null;
+    };
+
+    render(
+      <AuthProvider apiClient={mockApi}>
+        <Probe />
+        <AuthGate />
+      </AuthProvider>
+    );
+
+    fireEvent.change(screen.getByLabelText(/nombre de usuario/i), {
+      target: { value: 'user_reset' },
+    });
+    fireEvent.change(screen.getByLabelText(/^contraseña/i), {
+      target: { value: 'Tempera2026!' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /iniciar sesión/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('heading', { name: /actualización obligatoria de contraseña/i })
+      ).toBeInTheDocument();
+    });
+    expect(authApi.getToken()).toBeTruthy();
+
+    // Iniciar changePassword sin resolver aún
+    const changeReq = authApi.changePassword('Tempera2026!', 'NuevaClaveRobusta2026!');
+
+    // Mientras tanto, ejecutar logout
+    await authApi.logout();
+    expect(authApi.getToken()).toBeNull();
+
+    // Ahora llega la respuesta IPC tardía de changePassword
+    resolveChange();
+    const res = await changeReq;
+
+    expect(res.success).toBe(false);
+    expect(res.error).toMatch(/cancelada/i);
+    expect(authApi.getToken()).toBeNull();
+    // No debe aparecer banner falso de cambio exitoso tras logout
+    expect(screen.queryByText(/contraseña actualizada exitosamente/i)).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/nombre de usuario/i)).toBeInTheDocument();
+  });
+
+  // 9. Rechazo backend de nueva contraseña inválida conserva la sesión activa
+  it('debe mostrar error claro cuando el backend rechaza la nueva contraseña por política sin cerrar la sesión', async () => {
+    vi.spyOn(mockApi, 'changePassword').mockRejectedValueOnce(
+      new ApiError(
+        'La nueva contraseña debe tener al menos 8 caracteres.',
+        ApiErrorKind.Validation,
+        ApiErrorCode.AuthNewPasswordPolicyViolation
+      )
+    );
+
+    await renderWithPasswordChangeRequired();
+
+    fireEvent.change(screen.getByLabelText(/^contraseña actual$/i), {
+      target: { value: 'Tempera2026!' },
+    });
+    fireEvent.change(screen.getByLabelText(/^nueva contraseña$/i), {
+      target: { value: 'NuevaClaveValida2026!' },
+    });
+    fireEvent.change(screen.getByLabelText(/^confirmar nueva contraseña$/i), {
+      target: { value: 'NuevaClaveValida2026!' },
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /actualizar contraseña y continuar/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toBeInTheDocument();
+      expect(screen.getByText(/al menos 8 caracteres/i)).toBeInTheDocument();
+    });
+
+    // Sigue en RestrictedAccessView sin haber cerrado sesión
+    expect(
+      screen.getByRole('heading', { name: /actualización obligatoria de contraseña/i })
+    ).toBeInTheDocument();
+  });
+
+  // 10. Sesión revocada durante la operación purga sesión y redirige a LoginView
+  it('debe purgar la sesión y redirigir al login si la sesión fue revocada durante changePassword', async () => {
+    vi.spyOn(mockApi, 'changePassword').mockRejectedValueOnce(
+      new ApiError(
+        'Sesión revocada o no válida.',
+        ApiErrorKind.Authentication,
+        ApiErrorCode.AuthSessionRevoked
+      )
+    );
+
+    await renderWithPasswordChangeRequired();
+
+    fireEvent.change(screen.getByLabelText(/^contraseña actual$/i), {
+      target: { value: 'Tempera2026!' },
+    });
+    fireEvent.change(screen.getByLabelText(/^nueva contraseña$/i), {
+      target: { value: 'NuevaClaveValida2026!' },
+    });
+    fireEvent.change(screen.getByLabelText(/^confirmar nueva contraseña$/i), {
+      target: { value: 'NuevaClaveValida2026!' },
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /actualizar contraseña y continuar/i }));
+
+    await waitFor(() => {
+      expect(screen.getByLabelText(/nombre de usuario/i)).toBeInTheDocument();
+      expect(screen.getByText(/sesión finalizada/i)).toBeInTheDocument();
+    });
+  });
+
+  // 11. Limpieza inmediata de token y cero almacenamiento persistente o acceso operativo previo
+  it('debe garantizar limpieza inmediata del token en memoria, cero persistencia y bloqueo operativo total previo al re-login', async () => {
+    const getStatsSpy = vi.spyOn(mockApi, 'getSystemStats');
+    localStorage.clear();
+    sessionStorage.clear();
+
+    const authApi: { getToken: () => string | null } = {
+      getToken: () => null,
+    };
+    const Probe = () => {
+      const { getSessionToken } = useAuth();
+      authApi.getToken = getSessionToken;
+      return null;
+    };
+
+    render(
+      <AuthProvider apiClient={mockApi}>
+        <Probe />
+        <AuthGate />
+      </AuthProvider>
+    );
+
+    fireEvent.change(screen.getByLabelText(/nombre de usuario/i), {
+      target: { value: 'user_reset' },
+    });
+    fireEvent.change(screen.getByLabelText(/^contraseña/i), {
+      target: { value: 'Tempera2026!' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /iniciar sesión/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('heading', { name: /actualización obligatoria de contraseña/i })
+      ).toBeInTheDocument();
+    });
+
+    // Ningún endpoint operativo invocado mientras must_change_password === true
+    expect(getStatsSpy).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByLabelText(/^contraseña actual$/i), {
+      target: { value: 'Tempera2026!' },
+    });
+    fireEvent.change(screen.getByLabelText(/^nueva contraseña$/i), {
+      target: { value: 'NuevaClaveSegura2026!' },
+    });
+    fireEvent.change(screen.getByLabelText(/^confirmar nueva contraseña$/i), {
+      target: { value: 'NuevaClaveSegura2026!' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /actualizar contraseña y continuar/i }));
+
+    await waitFor(() => {
+      expect(screen.getByLabelText(/nombre de usuario/i)).toBeInTheDocument();
+    });
+
+    // Token eliminado de inmediato en memoria y ausente de cualquier almacenamiento persistente
+    expect(authApi.getToken()).toBeNull();
+    expect(localStorage.length).toBe(0);
+    expect(sessionStorage.length).toBe(0);
+    expect(getStatsSpy).not.toHaveBeenCalled();
   });
 });

@@ -14,6 +14,8 @@ import React, {
 } from 'react';
 import type { VerifiedUserSummary } from '@/core/authTypes';
 import {
+  ApiError,
+  ApiErrorKind,
   api as defaultApi,
   setSessionInvalidHandler,
   setTokenProvider,
@@ -85,6 +87,8 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({
   const opSeqRef = useRef<number>(0);
   const isAuthenticatingRef = useRef<boolean>(false);
   const isLoggingOutRef = useRef<boolean>(false);
+  const isChangingPasswordRef = useRef<boolean>(false);
+  const isMountedRef = useRef<boolean>(true);
 
   // 3. Temporizadores y seguimiento de inactividad
   const lastActivityTimestampRef = useRef<number>(Date.now());
@@ -188,7 +192,10 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({
 
   // Limpieza integral al desmontar el componente (seguridad frente a StrictMode)
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
+      ++opSeqRef.current;
       clearSessionTimers();
     };
   }, [clearSessionTimers]);
@@ -347,6 +354,13 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({
       currentPassword: string,
       newPassword: string
     ): Promise<{ success: boolean; error?: string }> => {
+      if (isChangingPasswordRef.current || isAuthenticatingRef.current || isLoggingOutRef.current) {
+        return {
+          success: false,
+          error: 'Ya existe una operación de seguridad en curso.',
+        };
+      }
+
       if (!currentPassword || !newPassword) {
         return {
           success: false,
@@ -354,8 +368,16 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({
         };
       }
 
+      const currentOpId = ++opSeqRef.current;
+      isChangingPasswordRef.current = true;
+
       try {
         await apiClient.changePassword(currentPassword, newPassword);
+
+        // Protección contra respuestas IPC tardías tras logout o desmontaje
+        if (!isMountedRef.current || opSeqRef.current !== currentOpId || isLoggingOutRef.current) {
+          return { success: false, error: 'Operación cancelada.' };
+        }
 
         // Al completar exitosamente, purgar inmediatamente la sesión en memoria
         // ya que el backend revocó todas las sesiones activas del usuario.
@@ -363,14 +385,25 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({
         setSuccessMessage('Contraseña actualizada exitosamente. Inicie sesión con sus nuevas credenciales.');
         return { success: true };
       } catch (err) {
+        if (!isMountedRef.current || opSeqRef.current !== currentOpId || isLoggingOutRef.current) {
+          return { success: false, error: 'Operación cancelada.' };
+        }
+
         const errMsg =
           typeof err === 'string'
             ? err
             : (err as Error)?.message || 'Error técnico durante el cambio de contraseña.';
+
+        if (err instanceof ApiError && err.kind === ApiErrorKind.Authentication) {
+          handleExpiration(errMsg);
+        }
+
         return { success: false, error: errMsg };
+      } finally {
+        isChangingPasswordRef.current = false;
       }
     },
-    [apiClient, purgeLocalSession]
+    [apiClient, purgeLocalSession, handleExpiration]
   );
 
   const clearSuccessMessage = useCallback(() => {

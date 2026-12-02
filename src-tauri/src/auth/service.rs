@@ -865,18 +865,27 @@ pub fn change_user_password(
     // 6. Transacción atómica e inmediata en SQLite
     let tx = ImmediateTx::begin(conn)?;
 
-    // 6.1. Re-verificación atómica: verificar que la sesión sigue activa (no revocada concurrentemente)
-    let session_active: bool = tx
+    // 6.1. Re-verificación atómica: verificar que la sesión sigue activa, no expirada y usuario activo/no en cuarentena
+    let session_valid_and_user_active: bool = tx
         .query_row(
-            "SELECT COUNT(1) FROM user_sessions WHERE session_token_hash = ?1 AND is_revoked = 0",
-            params![token_hash],
+            "SELECT COUNT(1)
+             FROM user_sessions s
+             INNER JOIN users u ON s.user_id = u.id
+             WHERE s.session_token_hash = ?1
+               AND s.is_revoked = 0
+               AND s.expires_at_utc > ?2
+               AND s.idle_expires_at_utc > ?2
+               AND u.id = ?3
+               AND u.is_active = 1
+               AND NOT EXISTS(SELECT 1 FROM historical_unresolved_accounts WHERE user_id = u.id)",
+            params![token_hash, now_utc, user_id],
             |r| r.get::<_, i64>(0),
         )
         .map(|c| c > 0)
         .unwrap_or(false);
 
-    if !session_active {
-        return Err(TemperaError::Unauthorized("Sesión revocada o no válida.".into()));
+    if !session_valid_and_user_active {
+        return Err(TemperaError::Unauthorized("Sesión revocada, expirada o cuenta restringida.".into()));
     }
 
     // 6.2. Re-verificación atómica: comprobar que no hubo cambio concurrente de contraseña
@@ -941,7 +950,7 @@ pub fn change_user_password(
         .unwrap_or(false);
 
     if has_audit_trail {
-        let _ = session::log_session_audit_entry(
+        session::log_session_audit_entry(
             &tx,
             Some(user_id),
             "PASSWORD_CHANGED",
@@ -952,7 +961,7 @@ pub fn change_user_password(
             None,
             None,
             &now_utc,
-        );
+        )?;
     }
 
     // 6.7. Confirmar transacción atómica

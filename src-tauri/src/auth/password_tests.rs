@@ -554,6 +554,22 @@ mod tests {
                 assert!(!eid.contains(new_str), "La nueva contraseña no debe estar en entity_id");
             }
         }
+
+        // Inspeccionar audit_trail encadenado
+        let mut stmt_trail = conn
+            .prepare("SELECT previous_state_json, new_state_json, reason, entity_id FROM audit_trail")
+            .unwrap();
+        let mut trail_rows = stmt_trail.query([]).unwrap();
+        while let Some(row) = trail_rows.next().unwrap() {
+            for idx in 0..4 {
+                let val: Option<String> = row.get(idx).unwrap();
+                if let Some(v) = val {
+                    assert!(!v.contains(old_str), "La contraseña anterior no debe estar en audit_trail");
+                    assert!(!v.contains(new_str), "La nueva contraseña no debe estar en audit_trail");
+                    assert!(!v.contains(&token), "El token no debe estar en audit_trail");
+                }
+            }
+        }
     }
 
     // =========================================================================
@@ -564,26 +580,43 @@ mod tests {
         let mut conn = create_test_password_db();
         let token = login_and_get_session(&mut conn, "operador1", "ClaveInicial2026!");
 
-        let hash_before: String = conn.query_row(
-            "SELECT password_hash FROM users WHERE username = 'operador1'",
+        let (hash_before, auth_ver_before): (String, i64) = conn.query_row(
+            "SELECT password_hash, authorization_version FROM users WHERE username = 'operador1'",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         ).unwrap();
 
-        // Intento con contraseña actual incorrecta
+        // A. Intento con contraseña actual incorrecta
         let wrong_pw = RawPassword::new("PasswordFalso!".to_string());
         let new_pw = RawPassword::new("NuevaClave2026!".to_string());
 
         let res = change_user_password(&mut conn, &token, &wrong_pw, &new_pw);
         assert!(res.is_err());
 
-        // El hash debe ser exactamente el mismo
-        let hash_after: String = conn.query_row(
-            "SELECT password_hash FROM users WHERE username = 'operador1'",
+        // B. Falla transaccional inyectada DESPUÉS de UPDATE users y UPDATE user_sessions
+        // mediante trigger temporal sobre audit_logs -> debe ejecutar ROLLBACK completo.
+        conn.execute(
+            "CREATE TRIGGER trg_test_fail_pwd_audit
+             BEFORE INSERT ON audit_logs
+             WHEN NEW.action = 'PASSWORD_CHANGED'
+             BEGIN
+                 SELECT RAISE(ABORT, 'Falla transaccional inyectada en auditoria');
+             END;",
             [],
-            |r| r.get(0),
         ).unwrap();
-        assert_eq!(hash_before, hash_after, "El hash no debe haber cambiado tras fallo");
+
+        let valid_current_pw = RawPassword::new("ClaveInicial2026!".to_string());
+        let res_mid_tx_fail = change_user_password(&mut conn, &token, &valid_current_pw, &new_pw);
+        assert!(res_mid_tx_fail.is_err(), "La inyección de error en auditoría debe abortar la transacción");
+
+        // El hash y authorization_version deben ser exactamente los mismos (rollback efectivo)
+        let (hash_after, auth_ver_after): (String, i64) = conn.query_row(
+            "SELECT password_hash, authorization_version FROM users WHERE username = 'operador1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(hash_before, hash_after, "El hash no debe haber cambiado tras rollback");
+        assert_eq!(auth_ver_before, auth_ver_after, "authorization_version debe conservarse tras rollback");
 
         // must_change_password sigue en 1
         let must_change: i64 = conn.query_row(
@@ -593,13 +626,13 @@ mod tests {
         ).unwrap();
         assert_eq!(must_change, 1, "must_change_password debe conservarse en 1");
 
-        // La sesión no fue revocada
+        // La sesión no fue revocada tras el rollback
         let session_revoked: i64 = conn.query_row(
             "SELECT is_revoked FROM user_sessions WHERE session_token_hash = ?1",
             [session::hash_session_token(&token)],
             |r| r.get(0),
         ).unwrap();
-        assert_eq!(session_revoked, 0, "La sesión no debe haberse revocado");
+        assert_eq!(session_revoked, 0, "La sesión no debe haberse revocado tras rollback");
     }
 
     // =========================================================================

@@ -3,7 +3,7 @@
 // Autoservicio seguro de cambio de contraseña y resolución de must_change_password.
 // ==============================================================================
 
-import React, { useState } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   KeyRound,
   ShieldCheck,
@@ -33,6 +33,16 @@ export const RestrictedAccessView: React.FC = () => {
   const [isLoggingOut, setIsLoggingOut] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  const isSubmittingRef = useRef(false);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
   // Validaciones en tiempo real
   const hasMinLength = newPassword.length >= 8;
   const passwordsMatch = newPassword.length > 0 && newPassword === confirmPassword;
@@ -48,20 +58,28 @@ export const RestrictedAccessView: React.FC = () => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canSubmit) return;
+    if (!canSubmit || isSubmittingRef.current) return;
 
+    isSubmittingRef.current = true;
     setErrorMessage(null);
     setIsSubmitting(true);
 
     try {
       const result = await changePassword(currentPassword, newPassword);
+      if (!isMountedRef.current) return;
+
       if (!result.success) {
         setErrorMessage(result.error || 'No se pudo actualizar la contraseña.');
         // Limpiar contraseña actual por seguridad si fue incorrecta
         setCurrentPassword('');
+      } else {
+        setCurrentPassword('');
+        setNewPassword('');
+        setConfirmPassword('');
       }
       // Si tuvo éxito, changePassword ya purga la sesión y AuthGate transiciona a LoginView con successMessage.
     } catch (err) {
+      if (!isMountedRef.current) return;
       const msg =
         typeof err === 'string'
           ? err
@@ -69,7 +87,10 @@ export const RestrictedAccessView: React.FC = () => {
       setErrorMessage(msg);
       setCurrentPassword('');
     } finally {
-      setIsSubmitting(false);
+      isSubmittingRef.current = false;
+      if (isMountedRef.current) {
+        setIsSubmitting(false);
+      }
     }
   };
 
@@ -78,7 +99,9 @@ export const RestrictedAccessView: React.FC = () => {
     try {
       await logout();
     } finally {
-      setIsLoggingOut(false);
+      if (isMountedRef.current) {
+        setIsLoggingOut(false);
+      }
     }
   };
 

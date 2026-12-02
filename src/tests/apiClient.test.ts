@@ -37,6 +37,14 @@ describe('TEMPERA Servicios y Capa de Abstracción de API', () => {
       const errRestricted = classifyError('Acceso denegado: Cuenta inactiva o en cuarentena.');
       expect(errRestricted.kind).toBe(ApiErrorKind.Authentication);
       expect(errRestricted.code).toBe(ApiErrorCode.AuthAccountRestricted);
+
+      const errInactiveUser = classifyError('Acceso denegado: Usuario inactivo administrativamente');
+      expect(errInactiveUser.kind).toBe(ApiErrorKind.Authentication);
+      expect(errInactiveUser.code).toBe(ApiErrorCode.AuthAccountRestricted);
+
+      const errMissingToken = classifyError('Token de sesión requerido.');
+      expect(errMissingToken.kind).toBe(ApiErrorKind.Authentication);
+      expect(errMissingToken.code).toBe(ApiErrorCode.AuthSessionInvalid);
     });
 
     it('debe clasificar correctamente errores de autorización y alcance territorial con códigos específicos', () => {
@@ -65,6 +73,14 @@ describe('TEMPERA Servicios y Capa de Abstracción de API', () => {
       const errSys = classifyError('Error de disco SQLite: IO error');
       expect(errSys.kind).toBe(ApiErrorKind.System);
       expect(errSys.code).toBe(ApiErrorCode.SystemError);
+
+      const errCurrPwd = classifyError('Contraseña actual incorrecta.');
+      expect(errCurrPwd.kind).toBe(ApiErrorKind.Validation);
+      expect(errCurrPwd.code).toBe(ApiErrorCode.AuthCurrentPasswordIncorrect);
+
+      const errPolicy = classifyError('La nueva contraseña debe tener al menos 8 caracteres.');
+      expect(errPolicy.kind).toBe(ApiErrorKind.Validation);
+      expect(errPolicy.code).toBe(ApiErrorCode.AuthNewPasswordPolicyViolation);
     });
   });
 
@@ -307,6 +323,42 @@ describe('TEMPERA Servicios y Capa de Abstracción de API', () => {
       expect(caughtError).toBeInstanceOf(ApiError);
       expect((caughtError as ApiError).kind).toBe(ApiErrorKind.Authorization);
       // El handler de sesión NO debe haber sido invocado: el usuario sigue teniendo sesión válida
+      expect(invalidationSpy).not.toHaveBeenCalled();
+
+      vi.doUnmock('@tauri-apps/api/core');
+    });
+
+    it('debe invocar change_password inyectando el token desde el proveedor y sin invalidar sesión ante contraseña actual errónea', async () => {
+      const mockInvoke = vi.fn();
+      vi.doMock('@tauri-apps/api/core', () => ({
+        invoke: mockInvoke,
+      }));
+
+      const invalidationSpy = vi.fn();
+      setTokenProvider(() => 'session-token-pwd-change');
+      setSessionInvalidHandler(invalidationSpy);
+
+      const desktopApi = new TauriDesktopApi();
+      mockInvoke.mockResolvedValueOnce(undefined);
+
+      await desktopApi.changePassword('ClaveActual2026!', 'NuevaClave2026!');
+      expect(mockInvoke).toHaveBeenCalledWith('change_password', {
+        sessionToken: 'session-token-pwd-change',
+        currentPassword: 'ClaveActual2026!',
+        newPassword: 'NuevaClave2026!',
+      });
+
+      mockInvoke.mockRejectedValueOnce('Contraseña actual incorrecta.');
+      let err: unknown;
+      try {
+        await desktopApi.changePassword('Equivocada!', 'NuevaClave2026!');
+      } catch (e) {
+        err = e;
+      }
+
+      expect(err).toBeInstanceOf(ApiError);
+      expect((err as ApiError).kind).toBe(ApiErrorKind.Validation);
+      expect((err as ApiError).code).toBe(ApiErrorCode.AuthCurrentPasswordIncorrect);
       expect(invalidationSpy).not.toHaveBeenCalled();
 
       vi.doUnmock('@tauri-apps/api/core');
