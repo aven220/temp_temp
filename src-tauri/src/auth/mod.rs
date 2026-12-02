@@ -1,3 +1,4 @@
+pub mod bootstrap;
 pub mod crypto;
 pub mod models;
 pub mod service;
@@ -10,7 +11,13 @@ mod tests;
 mod session_tests;
 #[cfg(test)]
 mod password_tests;
+#[cfg(test)]
+mod bootstrap_tests;
 
+pub use bootstrap::{
+    is_bootstrap_completed, get_bootstrap_status, execute_system_bootstrap,
+    BOOTSTRAP_COMPLETED_KEY,
+};
 pub use crypto::{
     hash_password, verify_password, verify_dummy, needs_rehash, get_argon2_limiter,
     RawPassword, Argon2ResourceLimiter, Argon2Permit,
@@ -20,11 +27,12 @@ pub use crypto::{
 pub use models::{
     AuthenticatedUser, VerifiedUserSummary, AuthenticationFailureReason, AuthenticationResult,
     VerifyCredentialsResponse, LoginResponse, ValidateSessionResponse, LogoutResponse,
-    GENERIC_AUTH_ERROR_MESSAGE,
+    BootstrapStatusResponse, GENERIC_AUTH_ERROR_MESSAGE,
 };
 pub use service::{
-    verify_user_credentials,
-    reset_user_password, unlock_user_account, change_user_password, MAX_FAILED_ATTEMPTS, LOCKOUT_MINUTES,
+    verify_user_credentials, validate_password_policy,
+    reset_user_password, unlock_user_account, change_user_password,
+    MAX_FAILED_ATTEMPTS, LOCKOUT_MINUTES, MIN_PASSWORD_LENGTH,
 };
 pub use session::{
     create_session, validate_session, revoke_session, invalidate_previous_sessions,

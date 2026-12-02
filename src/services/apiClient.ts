@@ -12,6 +12,7 @@ import type {
   Thermometer,
 } from '@/core/types';
 import type {
+  BootstrapStatusResponse,
   LoginResponse,
   LogoutResponse,
   ValidateSessionResponse,
@@ -37,6 +38,7 @@ export enum ApiErrorCode {
   AuthScopeDenied = 'AUTH_SCOPE_DENIED',
   AuthCurrentPasswordIncorrect = 'AUTH_CURRENT_PASSWORD_INCORRECT',
   AuthNewPasswordPolicyViolation = 'AUTH_NEW_PASSWORD_POLICY_VIOLATION',
+  AuthBootstrapCompleted = 'AUTH_BOOTSTRAP_COMPLETED',
   ValidationError = 'VALIDATION_ERROR',
   NotFound = 'NOT_FOUND',
   SystemError = 'SYSTEM_ERROR',
@@ -167,13 +169,23 @@ export function classifyError(errorMsg: string, originalErr?: unknown): ApiError
   }
 
   if (
+    lower.includes('ya ha sido inicializado') ||
+    lower.includes('ya fue inicializado') ||
+    lower.includes('bootstrap inicial no puede ejecutarse')
+  ) {
+    return new ApiError(errorMsg, ApiErrorKind.Validation, ApiErrorCode.AuthBootstrapCompleted, originalErr);
+  }
+
+  if (
     lower.includes('política de contraseña') ||
     lower.includes('politica de contrasena') ||
     lower.includes('al menos 8 caracteres') ||
     lower.includes('diferente de la contraseña actual') ||
     lower.includes('diferente de la contrasena actual') ||
     lower.includes('la nueva contraseña no puede estar vacía') ||
-    lower.includes('la nueva contrasena no puede estar vacia')
+    lower.includes('la nueva contrasena no puede estar vacia') ||
+    lower.includes('la contraseña no puede estar vacía') ||
+    lower.includes('la contrasena no puede estar vacia')
   ) {
     return new ApiError(errorMsg, ApiErrorKind.Validation, ApiErrorCode.AuthNewPasswordPolicyViolation, originalErr);
   }
@@ -184,6 +196,9 @@ export function classifyError(errorMsg: string, originalErr?: unknown): ApiError
     lower.includes('validación') ||
     lower.includes('validacion') ||
     lower.includes('requerido') ||
+    lower.includes('es obligatorio') ||
+    lower.includes('sin espacios') ||
+    lower.includes('ya se encuentra registrado') ||
     lower.includes('rango')
   ) {
     return new ApiError(errorMsg, ApiErrorKind.Validation, ApiErrorCode.ValidationError, originalErr);
@@ -212,6 +227,10 @@ export const getTokenProvider = (): TokenProvider | null => globalTokenProvider;
 export const getSessionInvalidHandler = (): SessionInvalidHandler | null => globalSessionInvalidHandler;
 
 export interface ITemperaApi {
+  // Bootstrap inicial del sistema (sin sesión previa)
+  getBootstrapStatus(): Promise<BootstrapStatusResponse>;
+  executeSystemBootstrap(username: string, fullName: string, password: string): Promise<void>;
+
   // Autenticación & Sesión (validateSession y logout requieren token explícito del ciclo de vida)
   login(username: string, password: string): Promise<LoginResponse>;
   validateSession(sessionToken: string): Promise<ValidateSessionResponse>;
@@ -271,6 +290,19 @@ export class TauriDesktopApi implements ITemperaApi {
       console.error(`[TauriDesktopApi] Error invocando comando IPC '${cmd}':`, err);
       throw apiError;
     }
+  }
+
+  // Comandos IPC de Bootstrap Inicial
+  getBootstrapStatus(): Promise<BootstrapStatusResponse> {
+    return this.invoke<BootstrapStatusResponse>('get_bootstrap_status');
+  }
+
+  executeSystemBootstrap(username: string, fullName: string, password: string): Promise<void> {
+    return this.invoke<void>('execute_system_bootstrap', {
+      username,
+      fullName,
+      password,
+    });
   }
 
   // Comandos IPC de Autenticación
@@ -351,6 +383,12 @@ export class TauriDesktopApi implements ITemperaApi {
 
 // 2. Implementación Mock / Fallback para desarrollo en navegador o pruebas unitarias aisladas
 export class MockDevelopmentApi implements ITemperaApi {
+  private mockBootstrapCompleted: boolean;
+
+  constructor(options?: { bootstrapRequired?: boolean }) {
+    this.mockBootstrapCompleted = !(options?.bootstrapRequired ?? false);
+  }
+
   private activeMockSession: {
     token: string;
     user: VerifiedUserSummary;
@@ -416,20 +454,82 @@ export class MockDevelopmentApi implements ITemperaApi {
   ];
 
   // Métodos de Autenticación Mock
-  private mockUsers: Record<string, { name: string; mustChange: boolean }> = {
+  private mockUsers: Record<string, { name: string; mustChange: boolean; password?: string }> = {
     superadmin: { name: 'Administrador Principal', mustChange: false },
     operario1: { name: 'Operario de Turno', mustChange: false },
     auditor: { name: 'Auditor de Calidad', mustChange: false },
     user_reset: { name: 'Usuario Con Reset Obligatorio', mustChange: true },
   };
 
+  async getBootstrapStatus(): Promise<BootstrapStatusResponse> {
+    return {
+      bootstrap_completed: this.mockBootstrapCompleted,
+      bootstrap_required: !this.mockBootstrapCompleted,
+    };
+  }
+
+  async executeSystemBootstrap(username: string, fullName: string, password: string): Promise<void> {
+    if (this.mockBootstrapCompleted) {
+      throw new ApiError(
+        'El sistema ya ha sido inicializado. El bootstrap inicial no puede ejecutarse nuevamente.',
+        ApiErrorKind.Validation,
+        ApiErrorCode.AuthBootstrapCompleted
+      );
+    }
+
+    const trimmedUser = username.trim().toLowerCase();
+    const trimmedName = fullName.trim();
+    if (!trimmedUser || trimmedUser.length < 3 || /\s/.test(trimmedUser)) {
+      throw new ApiError(
+        'El nombre de usuario debe tener entre 3 y 64 caracteres sin espacios.',
+        ApiErrorKind.Validation,
+        ApiErrorCode.ValidationError
+      );
+    }
+    if (!trimmedName || trimmedName.length < 2) {
+      throw new ApiError(
+        'El nombre completo debe tener entre 2 y 120 caracteres válidos.',
+        ApiErrorKind.Validation,
+        ApiErrorCode.ValidationError
+      );
+    }
+    if (!password || !password.trim() || password.length < 8) {
+      throw new ApiError(
+        'La nueva contraseña debe tener al menos 8 caracteres.',
+        ApiErrorKind.Validation,
+        ApiErrorCode.AuthNewPasswordPolicyViolation
+      );
+    }
+
+    this.mockUsers[trimmedUser] = {
+      name: trimmedName,
+      mustChange: false,
+      password,
+    };
+    this.mockBootstrapCompleted = true;
+  }
+
   async login(username: string, password: string): Promise<LoginResponse> {
     // Validación estricta de credenciales en mock (sin bypass)
+    if (!this.mockBootstrapCompleted) {
+      return {
+        success: false,
+        error_message: 'Credenciales no válidas o acceso restringido.',
+      };
+    }
+
     const trimmedUser = username.trim().toLowerCase();
     const userInfo = this.mockUsers[trimmedUser];
 
-    // Contraseña requerida no vacía y usuario existente
-    if (!userInfo || !password || password.length < 4 || password === 'wrong_password') {
+    // Contraseña requerida no vacía, usuario existente y coincidencia exacta si se registró en bootstrap
+    const passwordValid =
+      userInfo &&
+      password &&
+      password.length >= 4 &&
+      password !== 'wrong_password' &&
+      (userInfo.password === undefined || userInfo.password === password);
+
+    if (!passwordValid) {
       return {
         success: false,
         error_message: 'Credenciales no válidas o acceso restringido.',

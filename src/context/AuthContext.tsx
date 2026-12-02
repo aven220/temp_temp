@@ -37,8 +37,12 @@ export type AuthStatus =
   | 'session_expired'
   | 'error';
 
+export type BootstrapState = 'checking' | 'required' | 'completed' | 'error';
+
 export interface AuthContextValue {
   status: AuthStatus;
+  bootstrapState: BootstrapState;
+  bootstrapError: string | null;
   user: VerifiedUserSummary | null;
   error: string | null;
   expirationReason: string | null;
@@ -47,6 +51,12 @@ export interface AuthContextValue {
   login: (username: string, password: string) => Promise<{ success: boolean; error?: string }>;
   logout: () => Promise<void>;
   changePassword: (currentPassword: string, newPassword: string) => Promise<{ success: boolean; error?: string }>;
+  executeSystemBootstrap: (
+    username: string,
+    fullName: string,
+    password: string
+  ) => Promise<{ success: boolean; error?: string }>;
+  refreshBootstrapStatus: () => Promise<void>;
   validateSession: () => Promise<boolean>;
   resetError: () => void;
   clearSuccessMessage: () => void;
@@ -75,6 +85,8 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({
   checkIntervalMs = DEFAULT_CHECK_INTERVAL_MS,
 }) => {
   const [status, setStatus] = useState<AuthStatus>('unauthenticated');
+  const [bootstrapState, setBootstrapState] = useState<BootstrapState>('checking');
+  const [bootstrapError, setBootstrapError] = useState<string | null>(null);
   const [user, setUser] = useState<VerifiedUserSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [expirationReason, setExpirationReason] = useState<string | null>(null);
@@ -85,9 +97,11 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({
 
   // 2. Control de concurrencia y secuencias de operación (Late IPC responses protection)
   const opSeqRef = useRef<number>(0);
+  const bootstrapSeqRef = useRef<number>(0);
   const isAuthenticatingRef = useRef<boolean>(false);
   const isLoggingOutRef = useRef<boolean>(false);
   const isChangingPasswordRef = useRef<boolean>(false);
+  const isBootstrappingRef = useRef<boolean>(false);
   const isMountedRef = useRef<boolean>(true);
 
   // 3. Temporizadores y seguimiento de inactividad
@@ -196,9 +210,43 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({
     return () => {
       isMountedRef.current = false;
       ++opSeqRef.current;
+      ++bootstrapSeqRef.current;
       clearSessionTimers();
     };
   }, [clearSessionTimers]);
+
+  // Consulta pública inicial del estado de bootstrap en el backend
+  const refreshBootstrapStatus = useCallback(async (): Promise<void> => {
+    const reqId = ++bootstrapSeqRef.current;
+    setBootstrapState('checking');
+    setBootstrapError(null);
+
+    try {
+      const res = await apiClient.getBootstrapStatus();
+      if (!isMountedRef.current || bootstrapSeqRef.current !== reqId) {
+        return;
+      }
+      if (res.bootstrap_completed) {
+        setBootstrapState('completed');
+      } else {
+        setBootstrapState('required');
+      }
+    } catch (err) {
+      if (!isMountedRef.current || bootstrapSeqRef.current !== reqId) {
+        return;
+      }
+      const msg =
+        typeof err === 'string'
+          ? err
+          : (err as Error)?.message || 'No se pudo verificar el estado de inicialización del sistema.';
+      setBootstrapError(msg);
+      setBootstrapState('error');
+    }
+  }, [apiClient]);
+
+  useEffect(() => {
+    refreshBootstrapStatus();
+  }, [refreshBootstrapStatus]);
 
   // Registro global del proveedor de token e invalidación reactiva para el cliente API
   useEffect(() => {
@@ -406,6 +454,79 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({
     [apiClient, purgeLocalSession, handleExpiration]
   );
 
+  // Operación: Ejecución única e irreversible del Bootstrap Inicial
+  const executeSystemBootstrap = useCallback(
+    async (
+      username: string,
+      fullName: string,
+      password: string
+    ): Promise<{ success: boolean; error?: string }> => {
+      if (isBootstrappingRef.current) {
+        return {
+          success: false,
+          error: 'Ya existe una operación de inicialización en curso.',
+        };
+      }
+
+      const currentReqId = ++bootstrapSeqRef.current;
+      isBootstrappingRef.current = true;
+      setBootstrapError(null);
+
+      try {
+        await apiClient.executeSystemBootstrap(username, fullName, password);
+
+        if (!isMountedRef.current || bootstrapSeqRef.current !== currentReqId) {
+          return { success: false, error: 'Operación cancelada.' };
+        }
+
+        // Nunca iniciar sesión automáticamente: exigir login explícito tras creación exitosa
+        setBootstrapState('completed');
+        setSuccessMessage(
+          'Superadministrador inicial creado exitosamente. Inicie sesión con sus nuevas credenciales.'
+        );
+        return { success: true };
+      } catch (err) {
+        if (!isMountedRef.current || bootstrapSeqRef.current !== currentReqId) {
+          return { success: false, error: 'Operación cancelada.' };
+        }
+
+        const errMsg =
+          typeof err === 'string'
+            ? err
+            : (err as Error)?.message || 'Error técnico durante la creación del Superadministrador.';
+
+        // Verificar con el backend si el bootstrap sigue pendiente antes de permitir reintento
+        try {
+          const latestStatus = await apiClient.getBootstrapStatus();
+          if (!isMountedRef.current || bootstrapSeqRef.current !== currentReqId) {
+            return { success: false, error: 'Operación cancelada.' };
+          }
+          if (latestStatus.bootstrap_completed) {
+            setBootstrapState('completed');
+            setError(errMsg);
+          } else {
+            setBootstrapState('required');
+          }
+        } catch (statusErr) {
+          if (!isMountedRef.current || bootstrapSeqRef.current !== currentReqId) {
+            return { success: false, error: 'Operación cancelada.' };
+          }
+          const statusMsg =
+            typeof statusErr === 'string'
+              ? statusErr
+              : (statusErr as Error)?.message || 'No se pudo confirmar el estado del bootstrap.';
+          setBootstrapError(statusMsg);
+          setBootstrapState('error');
+        }
+
+        return { success: false, error: errMsg };
+      } finally {
+        isBootstrappingRef.current = false;
+      }
+    },
+    [apiClient]
+  );
+
   const clearSuccessMessage = useCallback(() => {
     setSuccessMessage(null);
   }, []);
@@ -425,6 +546,8 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({
 
   const contextValue: AuthContextValue = {
     status,
+    bootstrapState,
+    bootstrapError,
     user,
     error,
     expirationReason,
@@ -433,6 +556,8 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({
     login,
     logout,
     changePassword,
+    executeSystemBootstrap,
+    refreshBootstrapStatus,
     validateSession,
     resetError,
     clearSuccessMessage,

@@ -9,6 +9,7 @@ import { AuthProvider } from './context/AuthContext';
 import { useAuth } from './hooks/useAuth';
 import { LoginView } from './components/auth/LoginView';
 import { RestrictedAccessView } from './components/auth/RestrictedAccessView';
+import { SystemBootstrapView } from './components/auth/SystemBootstrapView';
 import { AppLayout, NavTab } from './components/layout/AppLayout';
 import { DashboardView } from './views/DashboardView';
 import { EquipmentView } from './views/EquipmentView';
@@ -20,7 +21,7 @@ import { temperatureService } from './services/temperatureService';
 import { equipmentService } from './services/equipmentService';
 import { systemService } from './services/systemService';
 
-import { ThermometerSnowflake, Loader2 } from 'lucide-react';
+import { ThermometerSnowflake, Loader2, AlertTriangle, RefreshCw } from 'lucide-react';
 
 import type {
   Area,
@@ -157,10 +158,16 @@ const OperativeApp: React.FC = () => {
  * o fuga de interfaz operativa sin credenciales validadas.
  */
 export const AuthGate: React.FC = () => {
-  const { status, isPasswordChangeRequired } = useAuth();
+  const {
+    status,
+    bootstrapState,
+    bootstrapError,
+    refreshBootstrapStatus,
+    isPasswordChangeRequired,
+  } = useAuth();
 
-  // 1. Estado de inicialización: Evita renderizado transitorio del dashboard
-  if (status === 'initializing') {
+  // 1. Estado de inicialización / verificación inicial de bootstrap: Evita renderizado transitorio
+  if (bootstrapState === 'checking' || status === 'initializing') {
     return (
       <div
         role="status"
@@ -180,17 +187,52 @@ export const AuthGate: React.FC = () => {
     );
   }
 
-  // 2. Si el usuario no está autenticado (o expiró, o error, o deslogueando): Mostrar LoginView
+  // 2. Fallo al consultar el estado del bootstrap: Fail-closed con opción de reintento
+  if (bootstrapState === 'error') {
+    return (
+      <div
+        role="alert"
+        className="min-h-screen w-screen flex flex-col items-center justify-center bg-slate-100 px-4 select-none"
+      >
+        <div className="w-full max-w-md bg-white rounded-2xl border border-rose-200 shadow-lg p-8 text-center">
+          <div className="w-12 h-12 rounded-xl bg-rose-100 text-rose-700 flex items-center justify-center mx-auto mb-3">
+            <AlertTriangle className="w-6 h-6" />
+          </div>
+          <h1 className="text-base font-bold text-slate-900">
+            Error de Verificación de Inicialización
+          </h1>
+          <p className="text-xs text-slate-600 mt-2">
+            {bootstrapError || 'No fue posible comprobar el estado inicial del sistema.'}
+          </p>
+          <button
+            type="button"
+            onClick={() => void refreshBootstrapStatus()}
+            className="mt-5 inline-flex items-center gap-2 px-4 py-2 bg-slate-800 hover:bg-slate-900 text-white text-xs font-medium rounded-lg transition-colors cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Reintentar verificación</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // 3. Si el sistema requiere bootstrap inicial del primer Superadministrador
+  if (bootstrapState === 'required') {
+    return <SystemBootstrapView />;
+  }
+
+  // 4. Si el usuario no está autenticado (o expiró, o error, o deslogueando): Mostrar LoginView
   if (status !== 'authenticated') {
     return <LoginView />;
   }
 
-  // 3. Si el usuario está autenticado pero requiere cambio obligatorio de contraseña: Acceso restringido
+  // 5. Si el usuario está autenticado pero requiere cambio obligatorio de contraseña: Acceso restringido
   if (isPasswordChangeRequired) {
     return <RestrictedAccessView />;
   }
 
-  // 4. Sesión válida y autorizada: Renderizar entorno operativo
+  // 6. Sesión válida y autorizada: Renderizar entorno operativo
   return <OperativeApp />;
 };
 

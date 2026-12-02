@@ -170,11 +170,12 @@ impl<'a> std::ops::Deref for ImmediateTx<'a> {
     }
 }
 
-/// Registra un evento de ciclo de vida de sesiones en audit_trail garantizando encadenamiento criptográfico.
-pub fn log_session_audit_entry(
+/// Registra un evento en audit_trail garantizando encadenamiento criptográfico SHA-256.
+pub fn log_canonical_audit_entry(
     conn: &Connection,
     user_id: Option<&str>,
     action: &str,
+    entity_type: &str,
     entity_id: &str,
     prev_state: Option<&str>,
     new_state: Option<&str>,
@@ -205,7 +206,7 @@ pub fn log_session_audit_entry(
         timestamp_utc,
         user_id,
         action,
-        entity_type: "user_sessions",
+        entity_type,
         entity_id,
         previous_state_json: prev_state,
         new_state_json: new_state,
@@ -223,13 +224,14 @@ pub fn log_session_audit_entry(
             sequence_number, id, timestamp_utc, user_id, action, entity_type, entity_id,
             previous_state_json, new_state_json, reason, ip_address, client_context_json,
             previous_record_hash, current_record_hash, event_origin
-        ) VALUES (?1, ?2, ?3, ?4, ?5, 'user_sessions', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'SYSTEM_GENERATED_V2')",
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'SYSTEM_GENERATED_V2')",
         rusqlite::params![
             next_seq,
             event_id,
             timestamp_utc,
             user_id,
             action,
+            entity_type,
             entity_id,
             prev_state,
             new_state,
@@ -242,6 +244,34 @@ pub fn log_session_audit_entry(
     ).map_err(TemperaError::Database)?;
 
     Ok(())
+}
+
+/// Registra un evento de ciclo de vida de sesiones en audit_trail garantizando encadenamiento criptográfico.
+pub fn log_session_audit_entry(
+    conn: &Connection,
+    user_id: Option<&str>,
+    action: &str,
+    entity_id: &str,
+    prev_state: Option<&str>,
+    new_state: Option<&str>,
+    reason: Option<&str>,
+    ip_address: Option<&str>,
+    client_ctx: Option<&str>,
+    timestamp_utc: &str,
+) -> TemperaResult<()> {
+    log_canonical_audit_entry(
+        conn,
+        user_id,
+        action,
+        "user_sessions",
+        entity_id,
+        prev_state,
+        new_state,
+        reason,
+        ip_address,
+        client_ctx,
+        timestamp_utc,
+    )
 }
 
 /// Crea una nueva sesión persistente vinculada estrictamente al resultado de una autenticación exitosa.

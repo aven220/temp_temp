@@ -799,6 +799,29 @@ pub fn reset_user_password(
     Ok(())
 }
 
+/// Longitud mínima canónica de contraseña vigente en TEMPERA (03B.5E / 03B.5F).
+/// Nota de diseño: `docs/AUTH_SECURITY_DESIGN_001.md` §6.2 menciona 10 caracteres en el flujo
+/// de bootstrap, pero 03B.5E consolidó 8 caracteres como política real uniforme en código.
+pub const MIN_PASSWORD_LENGTH: usize = 8;
+
+/// Valida la política canónica de contraseñas mediante una función única compartida
+/// para cambio de contraseña y bootstrap inicial.
+pub fn validate_password_policy(password: &RawPassword) -> TemperaResult<()> {
+    let pw_str = password.as_str();
+    if pw_str.trim().is_empty() {
+        return Err(TemperaError::Validation(
+            "La nueva contraseña no puede estar vacía.".into(),
+        ));
+    }
+    if pw_str.chars().count() < MIN_PASSWORD_LENGTH {
+        return Err(TemperaError::Validation(format!(
+            "La nueva contraseña debe tener al menos {} caracteres.",
+            MIN_PASSWORD_LENGTH
+        )));
+    }
+    Ok(())
+}
+
 /// Cambia de forma segura y atómica la contraseña del usuario derivado estrictamente de su token de sesión.
 ///
 /// Principios de seguridad (PROMPT 03B.5E):
@@ -832,13 +855,8 @@ pub fn change_user_password(
     let user_id = &auth_ctx.user_id;
 
     // 3. Validación de la política de contraseñas de la nueva contraseña
+    validate_password_policy(new_password)?;
     let new_pw_str = new_password.as_str();
-    if new_pw_str.trim().is_empty() {
-        return Err(TemperaError::Validation("La nueva contraseña no puede estar vacía.".into()));
-    }
-    if new_pw_str.chars().count() < 8 {
-        return Err(TemperaError::Validation("La nueva contraseña debe tener al menos 8 caracteres.".into()));
-    }
     if current_password.as_str() == new_pw_str {
         return Err(TemperaError::Validation("La nueva contraseña debe ser diferente de la contraseña actual.".into()));
     }

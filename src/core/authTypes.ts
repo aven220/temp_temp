@@ -55,3 +55,11 @@ export interface VerifyCredentialsResponse {
   user?: VerifiedUserSummary;
   error_message?: string;
 }
+
+/**
+ * Estado mínimo sanitizado de inicialización del sistema (`get_bootstrap_status`).
+ */
+export interface BootstrapStatusResponse {
+  bootstrap_completed: boolean;
+  bootstrap_required: boolean;
+}

@@ -128,6 +128,8 @@ pub fn run() {
             commands::system::get_recent_audits,
             commands::system::trigger_backup,
             commands::system::check_backup_integrity,
+            commands::auth::get_bootstrap_status,
+            commands::auth::execute_system_bootstrap,
             commands::auth::verify_credentials,
             commands::auth::login,
             commands::auth::validate_session,

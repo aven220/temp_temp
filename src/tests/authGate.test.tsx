@@ -24,15 +24,15 @@ describe('TEMPERA — Auth Gate y Control de Acceso Visual', () => {
   });
 
   // 1 & 2. Estado inicial no autenticado: LoginView visible, dashboard bloqueado
-  it('debe iniciar mostrando la pantalla de login sin renderizar el dashboard operativo', () => {
+  it('debe iniciar mostrando la pantalla de login sin renderizar el dashboard operativo', async () => {
     render(
       <AuthProvider apiClient={mockApi}>
         <AuthGate />
       </AuthProvider>
     );
 
+    expect(await screen.findByLabelText(/nombre de usuario/i)).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: /tempera/i })).toBeInTheDocument();
-    expect(screen.getByLabelText(/nombre de usuario/i)).toBeInTheDocument();
     expect(screen.getByLabelText(/^contraseña/i)).toBeInTheDocument();
     expect(screen.queryByText(/panel de control/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/equipos y sensores/i)).not.toBeInTheDocument();
@@ -64,7 +64,7 @@ describe('TEMPERA — Auth Gate y Control de Acceso Visual', () => {
       </AuthProvider>
     );
 
-    const usernameInput = screen.getByLabelText(/nombre de usuario/i);
+    const usernameInput = await screen.findByLabelText(/nombre de usuario/i);
     const passwordInput = screen.getByLabelText(/^contraseña/i);
     const submitBtn = screen.getByRole('button', { name: /iniciar sesión/i });
 
@@ -91,7 +91,7 @@ describe('TEMPERA — Auth Gate y Control de Acceso Visual', () => {
       </AuthProvider>
     );
 
-    const usernameInput = screen.getByLabelText(/nombre de usuario/i);
+    const usernameInput = await screen.findByLabelText(/nombre de usuario/i);
     const passwordInput = screen.getByLabelText(/^contraseña/i);
     const submitBtn = screen.getByRole('button', { name: /iniciar sesión/i });
 
@@ -116,7 +116,7 @@ describe('TEMPERA — Auth Gate y Control de Acceso Visual', () => {
     );
 
     // 1. Iniciar sesión
-    fireEvent.change(screen.getByLabelText(/nombre de usuario/i), { target: { value: 'operario1' } });
+    fireEvent.change(await screen.findByLabelText(/nombre de usuario/i), { target: { value: 'operario1' } });
     fireEvent.change(screen.getByLabelText(/^contraseña/i), { target: { value: 'Tempera2026!' } });
     fireEvent.click(screen.getByRole('button', { name: /iniciar sesión/i }));
 
@@ -146,7 +146,7 @@ describe('TEMPERA — Auth Gate y Control de Acceso Visual', () => {
     );
 
     // Iniciar sesión
-    fireEvent.change(screen.getByLabelText(/nombre de usuario/i), { target: { value: 'operario1' } });
+    fireEvent.change(await screen.findByLabelText(/nombre de usuario/i), { target: { value: 'operario1' } });
     fireEvent.change(screen.getByLabelText(/^contraseña/i), { target: { value: 'Tempera2026!' } });
     fireEvent.click(screen.getByRole('button', { name: /iniciar sesión/i }));
 
@@ -177,7 +177,7 @@ describe('TEMPERA — Auth Gate y Control de Acceso Visual', () => {
       </AuthProvider>
     );
 
-    fireEvent.change(screen.getByLabelText(/nombre de usuario/i), { target: { value: 'operario1' } });
+    fireEvent.change(await screen.findByLabelText(/nombre de usuario/i), { target: { value: 'operario1' } });
     fireEvent.change(screen.getByLabelText(/^contraseña/i), { target: { value: 'Tempera2026!' } });
     fireEvent.click(screen.getByRole('button', { name: /iniciar sesión/i }));
 
@@ -204,7 +204,7 @@ describe('TEMPERA — Auth Gate y Control de Acceso Visual', () => {
     );
 
     // Iniciar sesión con cuenta configurada con must_change_password: true
-    fireEvent.change(screen.getByLabelText(/nombre de usuario/i), { target: { value: 'user_reset' } });
+    fireEvent.change(await screen.findByLabelText(/nombre de usuario/i), { target: { value: 'user_reset' } });
     fireEvent.change(screen.getByLabelText(/^contraseña/i), { target: { value: 'Tempera2026!' } });
     fireEvent.click(screen.getByRole('button', { name: /iniciar sesión/i }));
 
@@ -238,7 +238,7 @@ describe('TEMPERA — Auth Gate y Control de Acceso Visual', () => {
     );
 
     // Autenticar como operario
-    fireEvent.change(screen.getByLabelText(/nombre de usuario/i), { target: { value: 'operario1' } });
+    fireEvent.change(await screen.findByLabelText(/nombre de usuario/i), { target: { value: 'operario1' } });
     fireEvent.change(screen.getByLabelText(/^contraseña/i), { target: { value: 'Tempera2026!' } });
     fireEvent.click(screen.getByRole('button', { name: /iniciar sesión/i }));
 

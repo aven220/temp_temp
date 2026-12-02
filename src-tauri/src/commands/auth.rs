@@ -5,8 +5,47 @@
 use tauri::State;
 use crate::db::DbState;
 use crate::auth::{
-    self, LoginResponse, LogoutResponse, RawPassword, ValidateSessionResponse, VerifyCredentialsResponse,
+    self, BootstrapStatusResponse, LoginResponse, LogoutResponse, RawPassword,
+    ValidateSessionResponse, VerifyCredentialsResponse,
 };
+
+/// Comando IPC público de solo lectura que consulta si el sistema requiere bootstrap inicial.
+/// No expone usuarios, identificadores, hashes ni metadatos internos de autorización.
+#[tauri::command]
+pub fn get_bootstrap_status(
+    db: State<DbState>,
+) -> Result<BootstrapStatusResponse, String> {
+    db.with_read_conn(|conn| auth::get_bootstrap_status(conn))
+        .map_err(|e| {
+            log::error!("Fallo al consultar el estado de inicialización del sistema: {}", e);
+            "Error interno del sistema al verificar el estado de inicialización.".to_string()
+        })
+}
+
+/// Comando IPC para ejecutar el bootstrap único e irreversible del primer Superadministrador.
+/// No acepta `user_id`, `role`, `scope` ni permisos desde el cliente.
+#[tauri::command]
+pub fn execute_system_bootstrap(
+    db: State<DbState>,
+    username: String,
+    full_name: String,
+    password: String,
+) -> Result<(), String> {
+    let raw_pw = RawPassword::new(password);
+
+    db.with_write_conn(|conn| {
+        auth::execute_system_bootstrap(conn, &username, &full_name, &raw_pw)
+    })
+    .map_err(|e| {
+        log::error!("Fallo durante el bootstrap inicial del sistema: {}", e);
+        match e {
+            crate::error::TemperaError::Validation(msg) => msg,
+            crate::error::TemperaError::Conflict(msg) => msg,
+            crate::error::TemperaError::Unauthorized(msg) => msg,
+            _ => "Error interno del sistema durante la inicialización del administrador.".to_string(),
+        }
+    })
+}
 
 /// Comando IPC para verificar credenciales de usuario.
 /// Aplica el principio de no discriminación y retorno sanitizado:

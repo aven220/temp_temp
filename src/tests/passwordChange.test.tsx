@@ -33,7 +33,7 @@ describe('TEMPERA — Cambio de Contraseña Frontend (RestrictedAccessView & Aut
     );
 
     // Iniciar sesión con user_reset (configurado en mock con must_change_password: true)
-    fireEvent.change(screen.getByLabelText(/nombre de usuario/i), { target: { value: 'user_reset' } });
+    fireEvent.change(await screen.findByLabelText(/nombre de usuario/i), { target: { value: 'user_reset' } });
     fireEvent.change(screen.getByLabelText(/^contraseña/i), { target: { value: 'Tempera2026!' } });
     fireEvent.click(screen.getByRole('button', { name: /iniciar sesión/i }));
 
@@ -295,7 +295,7 @@ describe('TEMPERA — Cambio de Contraseña Frontend (RestrictedAccessView & Aut
       </AuthProvider>
     );
 
-    fireEvent.change(screen.getByLabelText(/nombre de usuario/i), {
+    fireEvent.change(await screen.findByLabelText(/nombre de usuario/i), {
       target: { value: 'user_reset' },
     });
     fireEvent.change(screen.getByLabelText(/^contraseña/i), {
@@ -416,7 +416,7 @@ describe('TEMPERA — Cambio de Contraseña Frontend (RestrictedAccessView & Aut
       </AuthProvider>
     );
 
-    fireEvent.change(screen.getByLabelText(/nombre de usuario/i), {
+    fireEvent.change(await screen.findByLabelText(/nombre de usuario/i), {
       target: { value: 'user_reset' },
     });
     fireEvent.change(screen.getByLabelText(/^contraseña/i), {

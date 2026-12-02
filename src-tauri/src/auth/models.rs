@@ -189,3 +189,11 @@ impl LogoutResponse {
         }
     }
 }
+
+/// Estado mínimo sanitizado del bootstrap inicial del sistema (`get_bootstrap_status`).
+/// No expone usuarios, IDs, hashes ni metadatos internos de autorización.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootstrapStatusResponse {
+    pub bootstrap_completed: bool,
+    pub bootstrap_required: bool,
+}

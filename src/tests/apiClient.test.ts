@@ -81,6 +81,12 @@ describe('TEMPERA Servicios y Capa de Abstracción de API', () => {
       const errPolicy = classifyError('La nueva contraseña debe tener al menos 8 caracteres.');
       expect(errPolicy.kind).toBe(ApiErrorKind.Validation);
       expect(errPolicy.code).toBe(ApiErrorCode.AuthNewPasswordPolicyViolation);
+
+      const errBootstrapDone = classifyError(
+        'El sistema ya ha sido inicializado. El bootstrap inicial no puede ejecutarse nuevamente.'
+      );
+      expect(errBootstrapDone.kind).toBe(ApiErrorKind.Validation);
+      expect(errBootstrapDone.code).toBe(ApiErrorCode.AuthBootstrapCompleted);
     });
   });
 
@@ -360,6 +366,33 @@ describe('TEMPERA Servicios y Capa de Abstracción de API', () => {
       expect((err as ApiError).kind).toBe(ApiErrorKind.Validation);
       expect((err as ApiError).code).toBe(ApiErrorCode.AuthCurrentPasswordIncorrect);
       expect(invalidationSpy).not.toHaveBeenCalled();
+
+      vi.doUnmock('@tauri-apps/api/core');
+    });
+
+    it('debe invocar get_bootstrap_status y execute_system_bootstrap sin user_id, role ni permisos desde cliente', async () => {
+      const mockInvoke = vi.fn();
+      vi.doMock('@tauri-apps/api/core', () => ({
+        invoke: mockInvoke,
+      }));
+
+      const desktopApi = new TauriDesktopApi();
+
+      mockInvoke.mockResolvedValueOnce({
+        bootstrap_completed: false,
+        bootstrap_required: true,
+      });
+      const status = await desktopApi.getBootstrapStatus();
+      expect(mockInvoke).toHaveBeenCalledWith('get_bootstrap_status', undefined);
+      expect(status.bootstrap_required).toBe(true);
+
+      mockInvoke.mockResolvedValueOnce(undefined);
+      await desktopApi.executeSystemBootstrap('admin_inicial', 'Laura Mendoza', 'ClaveSegura2026!');
+      expect(mockInvoke).toHaveBeenCalledWith('execute_system_bootstrap', {
+        username: 'admin_inicial',
+        fullName: 'Laura Mendoza',
+        password: 'ClaveSegura2026!',
+      });
 
       vi.doUnmock('@tauri-apps/api/core');
     });
