@@ -2,7 +2,7 @@ name: Compilación del Instalador de Windows (TEMPERA)
 
 on:
   push:
-    branches: [ main, develop, "fix/**", "feature/**" ]
+    branches: [ main, develop, "fix/**", "feature/**", "feat/**" ]
   workflow_dispatch:
 
 jobs:
